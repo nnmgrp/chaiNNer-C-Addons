@@ -1,6 +1,7 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "pack_name": "chaiNNer-C-Addons",
+  "repository": "nnmgrp/chaiNNer-C-Addons",
   "target_min_version": "0.3.14",
   "addons_namespace": "_chainner_addons",
   "addons": [
@@ -9,7 +10,8 @@
       "stage": 1,
       "status": "ready",
       "enabled_by_default": true,
-      "title": "SD.cpp (C API v2) / PyTorch Kandinsky + LoRA + Qwen-Image-2.1",
+      "title": "SD.cpp (C API v2) + PyTorch Kandinsky + LoRA + Qwen-Image-2.1",
+      "description": "Генеративный апскейл и реставрация: выбор папки модели, стек LoRA (включая Qwen-Image-2.1-SR), авто-переключение SD.cpp / PyTorch.",
       "source_dir": "addons/sdcpp/_sdcpp_addon",
       "target_subpackage": "sdcpp",
       "bin_dir": "addons/sdcpp/bin",
@@ -18,35 +20,62 @@
           "source": "addons/sdcpp/entrypoints/chaiNNer_pytorch/sdcpp_addon.py",
           "target": "packages/chaiNNer_pytorch/sdcpp_addon.py"
         }
-      ]
+      ],
+      "binary_release": {
+        "asset_name": "sdcpp-v2-win-x64.zip",
+        "target_subdir": "bin",
+        "required_file": "stable-diffusion.dll",
+        "sha256": ""
+      },
+      "optional_pip": [
+        {
+          "id": "kandinsky_image_sr",
+          "label": "Kandinsky ImageSR 2.0 (PyTorch GGUF)",
+          "import_name": "kandinsky_image_sr",
+          "spec": "kandinsky-image-sr[gguf] @ https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-GGUF/resolve/main/python/kandinsky_image_sr-1.1.1-py3-none-any.whl"
+        }
+      ],
+      "smoke_test": {
+        "host_package": "packages.chaiNNer_pytorch",
+        "entrypoint_module": "packages.chaiNNer_pytorch.sdcpp_addon",
+        "expected_nodes": [
+          "chainner:sdcpp:apply_lora",
+          "chainner:sdcpp:load_model",
+          "chainner:sdcpp:process_image"
+        ]
+      }
     },
     {
       "id": "spandrel_custom_arches",
       "stage": 2,
       "status": "planned",
       "enabled_by_default": false,
-      "title": "Custom Spandrel PyTorch Architectures (LAWFFT, GateRv2, ConverseDnCNN, UNet, SRResNet, SwinUNet)"
+      "title": "Кастомные PyTorch-архитектуры (Spandrel)",
+      "description": "LAWFFT, GateRv2, ConverseDnCNN, UNet, SRResNet, SwinUNet через spandrel.MAIN_REGISTRY без замены апстримного spandrel."
     },
     {
       "id": "trt_fft_engine",
       "stage": 3,
       "status": "planned",
       "enabled_by_default": false,
-      "title": "Build FFT Engine + trt_dft_plugins.dll (TensorRT DFT for LAWFFT / GFISRv2)"
+      "title": "Build FFT Engine + trt_dft_plugins.dll (TensorRT)",
+      "description": "Конвертация и инференс FFT-моделей (LAWFFT, GFISRv2) в TensorRT через кастомный cuFFT-плагин."
     },
     {
       "id": "save_video_nvenc",
       "stage": 4,
       "status": "planned",
       "enabled_by_default": false,
-      "title": "Standalone pure-Python Save Video (NVENC)"
+      "title": "Save Video (NVENC) — отдельная нода",
+      "description": "Аппаратное кодирование H.264 / H.265 / AV1 NVENC через ffmpeg без замены штатной C++ Save Video."
     },
     {
       "id": "rfmsr",
       "stage": 5,
       "status": "planned",
       "enabled_by_default": false,
-      "title": "RFMSR 1.4B Restoration Node"
+      "title": "RFMSR 1.4B Restoration",
+      "description": "Нода восстановления изображений RFMSR 1.4B."
     }
   ]
 }

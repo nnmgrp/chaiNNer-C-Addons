@@ -2,11 +2,8 @@
 setlocal
 set "TARGET=%~1"
 if "%TARGET%"=="" (
-    set /p "TARGET=Path to portable Rift73 chaiNNer-C folder: "
+    start "" powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -STA -File "%~dp0manager.ps1"
+    exit /b 0
 )
-if "%TARGET%"=="" (
-    echo No target folder specified.
-    exit /b 1
-)
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" -Target "%TARGET%"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" -Target "%TARGET%" %2 %3 %4 %5 %6 %7 %8 %9
 exit /b %ERRORLEVEL%

@@ -1,8 +1,23 @@
 # chaiNNer-C-Addons
 
-Модульный drop-in пакет аддонов для портативной сборки [Rift73/chaiNNer-C](https://github.com/Rift73/chaiNNer-C) (`v0.3.14+`).
+Модульный пакет аддонов для портативной сборки [Rift73/chaiNNer-C](https://github.com/Rift73/chaiNNer-C) (`v0.3.14+`).
 
-**Главный принцип:** ни один апстримный файл `Rift73` (и бинарник `chainner_ext.pyd`) не редактируется и не перезаписывается. Пакет ставится аддитивно в `resources/src/_chainner_addons/` + тонкие загрузчики в `resources/src/packages/.../`, которые штатно подхватываются `api.registry.node_modules()`. При обновлении портативки `Rift73` достаточно заново запустить `install.bat`.
+**Главный принцип:** ни один оригинальный файл `Rift73` (и бинарник `chainner_ext.pyd`) не редактируется и не перезаписывается. Пакет ставится рядом в `resources/src/_chainner_addons/` и подключается через тонкие загрузчики в `resources/src/packages/.../`. При выходе новой версии `Rift73` достаточно распаковать свежий `chaiNNer-C`, открыть менеджер и нажать **«Установить / Обновить»**.
+
+---
+
+## Быстрая установка (в 2 клика, без консоли)
+
+1. Скачайте архив из [GitHub Releases](https://github.com/nnmgrp/chaiNNer-C-Addons/releases) (или `Code -> Download ZIP`) и распакуйте в любую папку.
+2. Запустите двойным кликом **`chaiNNer-C-Addons-Manager.bat`**.
+3. В открывшемся окне:
+   - Выберите папку с распакованным `chaiNNer-C` через **«Обзор…»** (менеджер также ищет её автоматически рядом и в `Downloads`).
+   - Отметьте галочками нужные аддоны.
+   - При необходимости включите:
+     - **«Установить Python-зависимости»** — сам поставит `kandinsky-image-sr[gguf]` во встроенный Python портативки;
+     - **«Докачать бинарники (DLL) из GitHub Releases»** — сам подтянет DLL (если опубликованы в релизе) или возьмёт их из локальной папки `addons\sdcpp\bin\`.
+   - Нажмите **«Установить / Обновить»** и запустите `chaiNNer-C`.
+4. Чтобы полностью удалить все аддоны без следов — нажмите **«Удалить все аддоны»** в менеджере (или запустите `uninstall.bat`).
 
 ---
 
@@ -15,6 +30,8 @@
 | 3 | `trt_fft_engine` | Планируется | Нода `Build FFT Engine` + `trt_dft_plugins.dll` + runtime-хук на `drft.load_plugins()` |
 | 4 | `save_video_nvenc` | Планируется | Отдельная pure-Python нода `Save Video (NVENC)` через `ffmpeg` без правки `chainner_ext.pyd` |
 | 5 | `rfmsr` | Планируется | Нода `RFMSR 1.4B` |
+
+Новые этапы добавляются в `addons.json` и автоматически появляются новыми галочками в `chaiNNer-C-Addons-Manager`.
 
 ---
 
@@ -44,8 +61,8 @@
 Положите в одну папку (например, `D:\Models\Qwen-Image-2.1\`):
 - `qwen-image-2.1-Q4_K_M.gguf` (или `.safetensors` DiT)
 - `qwen_image_vae.safetensors` (VAE)
-- `Qwen3-VL-8B-Instruct-Q4_K_M.gguf` (LLM text encoder → попадёт в `llm_path`)
-- `mmproj-Qwen3-VL-8B-F16.gguf` (Vision projector → попадёт в `llm_vision_path`)
+- `Qwen3-VL-8B-Instruct-Q4_K_M.gguf` (LLM text encoder → `llm_path`)
+- `mmproj-Qwen3-VL-8B-F16.gguf` (Vision projector → `llm_vision_path`)
 
 Затем выберите эту папку в `Load Generative Model`, подключите `Apply LoRA` с `sr_lora.safetensors` (из [DiffSynth-Studio/Qwen-Image-2.1-SR](https://modelscope.ai/models/DiffSynth-Studio/Qwen-Image-2.1-SR)) и передайте в `Process Image`.
 
@@ -53,29 +70,30 @@
 
 ---
 
-## Установка на портативку Rift73 (`v0.3.14+`)
+## CLI-установка (для продвинутых / скриптов)
 
-1. *(Опционально для SD.cpp)* Положите `stable-diffusion.dll` (сборку **C API v2** с `sd_ctx_create`, `sd_opt_set_loras`, `sd_opt_set_tensors`) и её `ggml*.dll` в `addons\sdcpp\bin\` **или** задайте переменную окружения `CHAINNER_SDCPP_DIR`.
-2. Запустите установку:
-   ```powershell
-   .\install.ps1 -Target "C:\path\to\chaiNNer-C-v0.3.14-win-x64"
-   ```
-   Или перетащите / введите путь в `install.bat`.
-   - Для предпросмотра без изменений: `.\install.ps1 -Target "..." -DryRun`
-   - Для dev-режима (симлинк-junction вместо копирования): `.\install.ps1 -Target "..." -Mode junction`
-3. Для полного удаления без следов:
-   ```powershell
-   .\install.ps1 -Target "C:\path\to\chaiNNer-C-v0.3.14-win-x64" -Uninstall
-   ```
-   (или `uninstall.bat`).
+```powershell
+# Предпросмотр
+.\install.ps1 -Target "C:\path\to\chaiNNer-C" -DryRun
+
+# Установка с авто-pip и smoke-test
+.\install.ps1 -Target "C:\path\to\chaiNNer-C" -InstallPip -DownloadBinaries -SmokeTest
+
+# Dev-режим (junction вместо копирования)
+.\install.ps1 -Target "C:\path\to\chaiNNer-C" -Mode junction
+
+# Проверка уже установленных аддонов
+.\install.ps1 -Target "C:\path\to\chaiNNer-C" -VerifyOnly
+
+# Полное удаление
+.\install.ps1 -Target "C:\path\to\chaiNNer-C" -Uninstall
+```
 
 ---
 
 ## Тесты
 
-Тесты запускаются встроенным Python из `chaiNNer-C` (при указании `PYTHONPATH` на `backend/src` или `resources/src` chaiNNer-C):
-
 ```powershell
-$env:PYTHONPATH = "F:\Downloads\chaiNNer-C-Addons\addons\sdcpp;F:\Downloads\chaiNNer-C-v0.3.4-win-x64\resources\src"
+$env:PYTHONPATH = "F:\Downloads\chaiNNer-C-Addons\addons\sdcpp;F:\Downloads\chaiNNer_C_git\backend\src"
 & "F:\Downloads\chaiNNer-C-v0.3.4-win-x64\python\python\python.exe" -m pytest tests -v
 ```

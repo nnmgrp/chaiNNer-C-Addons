@@ -8,6 +8,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = REPO_ROOT / "install.ps1"
+MANAGER = REPO_ROOT / "manager.ps1"
 
 
 def _run_installer(*args: str) -> subprocess.CompletedProcess[str]:
@@ -111,3 +112,68 @@ def test_installer_copy_install_and_clean_uninstall(tmp_path: Path) -> None:
     assert not entrypoint.exists()
     assert not (src / "_chainner_addons").exists()
     assert sentinel.read_text(encoding="utf-8") == before_text
+
+
+def test_powershell_scripts_parse_cleanly() -> None:
+    for script in (INSTALLER, MANAGER):
+        cmd = (
+            "$errors = $null; "
+            "$null = [System.Management.Automation.Language.Parser]::ParseFile("
+            f"{str(script)!r}, [ref]$null, [ref]$errors); "
+            "if ($errors.Count -gt 0) { "
+            "$errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 }"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", cmd],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"{script.name}: {res.stderr + res.stdout}"
+
+
+def test_installer_check_status_and_full_dry_run(tmp_path: Path) -> None:
+    portable = tmp_path / "chaiNNer-C-portable"
+    _make_fake_portable(portable)
+
+    before = _run_installer("-Target", str(portable), "-CheckStatus")
+    assert before.returncode == 0, before.stderr + before.stdout
+    status_before = json.loads(before.stdout)
+    assert status_before["layout_kind"] == "portable"
+    assert status_before["installed_ids"] == []
+
+    dry = _run_installer(
+        "-Target",
+        str(portable),
+        "-InstallPip",
+        "-DownloadBinaries",
+        "-SmokeTest",
+        "-DryRun",
+    )
+    assert dry.returncode == 0, dry.stderr + dry.stdout
+    assert "[DRY-RUN]" in dry.stdout
+
+
+def test_winforms_manager_builds_ui_in_check_only_mode(tmp_path: Path) -> None:
+    portable = tmp_path / "chaiNNer-C-portable"
+    _make_fake_portable(portable)
+
+    res = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-STA",
+            "-File",
+            str(MANAGER),
+            "-Target",
+            str(portable),
+            "-CheckOnly",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "MANAGER_GUI_OK" in res.stdout
