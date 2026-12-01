@@ -35,7 +35,7 @@ from .inputs import DiffusionModelInput, DiffusionModelOutput
         FileInput(
             "LoRA File",
             file_kind="pt",
-            filetypes=[".safetensors"],
+            filetypes=[".safetensors", ".gguf"],
         ),
         SliderInput(
             "Strength",

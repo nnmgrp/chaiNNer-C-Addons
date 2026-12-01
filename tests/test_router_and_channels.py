@@ -373,15 +373,15 @@ def test_shared_encoders_dir_and_card_defaults_in_process_node(
         spec,
         BackendMode.AUTO,
         1,
-        4,
         True,  # use_card_defaults
-        "",
-        "",
+        4,
         99,  # overridden by card_steps
         15.0,  # overridden by card_cfg
         0.9,
-        ImageInputMode.AUTO,
         SdSampler.HEUN,
+        "",
+        "",
+        ImageInputMode.AUTO,
         Seed(42),
         0,
     )

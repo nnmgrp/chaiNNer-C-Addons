@@ -34,6 +34,15 @@
         }
       ],
       "binary_release": {
+        "provider": "upstream_sdcpp",
+        "upstream_repo": "leejet/stable-diffusion.cpp",
+        "asset_patterns": {
+          "cuda12": "sd-master-*-bin-win-cuda12-x64.zip",
+          "vulkan": "sd-master-*-bin-win-vulkan-x64.zip",
+          "cpu": "sd-master-*-bin-win-cpu-x64.zip"
+        },
+        "cuda_runtime_asset": "cudart-sd-bin-win-cu12-x64.zip",
+        "default_backend": "cuda12",
         "asset_name": "sdcpp-v2-win-x64.zip",
         "target_subdir": "bin",
         "required_file": "stable-diffusion.dll",

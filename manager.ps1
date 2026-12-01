@@ -135,11 +135,17 @@ function Load-SavedSettings {
 }
 
 function Save-LastTarget {
-    param([string]$Folder)
+    param(
+        [string]$Folder,
+        [string]$Backend = "cuda12"
+    )
     if ([string]::IsNullOrWhiteSpace($Folder)) { return }
     try {
         New-Item -ItemType Directory -Force -Path $SettingsDir | Out-Null
-        $data = [ordered]@{ last_target = $Folder } | ConvertTo-Json
+        $data = [ordered]@{
+            last_target   = $Folder
+            sdcpp_backend = $Backend
+        } | ConvertTo-Json
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($SettingsFile, $data, $utf8NoBom)
     } catch {
@@ -391,12 +397,20 @@ function New-Brush {
                 <TextBlock Text="3. Дополнительные действия" FontWeight="SemiBold" Foreground="#CFD6E6" Margin="0,0,0,8"/>
                 <CheckBox x:Name="ChkPip" Margin="0,0,0,6"
                           Content="Установить Python-зависимости во встроенный Python (например, Kandinsky ImageSR)"/>
-                <WrapPanel>
+                <WrapPanel Margin="0,0,0,6">
                     <CheckBox x:Name="ChkDownloadBin" IsChecked="True" Margin="0,0,22,2"
-                              Content="Докачать бинарники (DLL) из GitHub Releases, если их нет локально"/>
+                              Content="Скачать официальные DLL SD.cpp (C API v2) из leejet/stable-diffusion.cpp (с кэшем)"/>
                     <CheckBox x:Name="ChkSmoke" IsChecked="True" Margin="0,0,0,2"
                               Content="Проверить импорт после установки"/>
                 </WrapPanel>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="Бэкенд SD.cpp (DLL):" Foreground="#CFD6E6" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <ComboBox x:Name="CmbSdCppBackend" Width="320" SelectedIndex="0" Padding="8,4">
+                        <ComboBoxItem Content="CUDA 12 — NVIDIA GPU (~430 MB)" Tag="cuda12"/>
+                        <ComboBoxItem Content="Vulkan — любой GPU (~31 MB)" Tag="vulkan"/>
+                        <ComboBoxItem Content="CPU — без GPU (~19 MB)" Tag="cpu"/>
+                    </ComboBox>
+                </StackPanel>
             </StackPanel>
         </Border>
 
@@ -451,6 +465,7 @@ $addonsHost = $window.FindName("AddonsHost")
 $chkPip = $window.FindName("ChkPip")
 $chkDownloadBin = $window.FindName("ChkDownloadBin")
 $chkSmoke = $window.FindName("ChkSmoke")
+$cmbSdCppBackend = $window.FindName("CmbSdCppBackend")
 $btnInstall = $window.FindName("BtnInstall")
 $btnVerify = $window.FindName("BtnVerify")
 $btnUninstall = $window.FindName("BtnUninstall")
@@ -568,11 +583,19 @@ function Append-Log {
     }
 }
 
+function Get-SelectedSdCppBackend {
+    if ($null -ne $cmbSdCppBackend -and $null -ne $cmbSdCppBackend.SelectedItem) {
+        return [string]$cmbSdCppBackend.SelectedItem.Tag
+    }
+    return "cuda12"
+}
+
 function Set-BusyState {
     param([bool]$Busy)
     $script:IsBusy = $Busy
     $btnBrowse.IsEnabled = -not $Busy
     $txtTarget.IsEnabled = -not $Busy
+    $cmbSdCppBackend.IsEnabled = -not $Busy
     $valid = Test-ChaiNNerFolder $txtTarget.Text.Trim()
     $btnInstall.IsEnabled = (-not $Busy) -and $valid -and $script:LastCompatOk
     $btnVerify.IsEnabled = (-not $Busy) -and $valid
@@ -606,7 +629,7 @@ function Refresh-TargetStatus {
         return
     }
 
-    Save-LastTarget -Folder $folder
+    Save-LastTarget -Folder $folder -Backend (Get-SelectedSdCppBackend)
     $pyText = if ($status.embedded_python) { "встроенный Python найден" } else { "встроенный Python не найден" }
     $uiText = if ($status.compatibility) { $status.compatibility.ui_kind } else { $status.layout_kind }
     $lblTargetStatus.Text = "OK: найден chaiNNer-C ($uiText, $pyText)"
@@ -632,7 +655,8 @@ function Refresh-TargetStatus {
         if (-not $addonStatusBadges.ContainsKey($id)) { continue }
         if ([string]$item.status -ne "ready") { continue }
         if ($item.installed) {
-            $binTag = if ($item.has_binary -eq $true) { " + DLL" } elseif ($item.has_binary -eq $false) { " (без DLL)" } else { "" }
+            $backendSuffix = if ($item.PSObject.Properties["binary_backend"] -and -not [string]::IsNullOrWhiteSpace([string]$item.binary_backend)) { " ($($item.binary_backend))" } else { "" }
+            $binTag = if ($item.has_binary -eq $true) { " + DLL$backendSuffix" } elseif ($item.has_binary -eq $false) { " (без DLL)" } else { "" }
             $addonStatusBadges[$id].Text = "Установлен$binTag"
             $addonStatusBadges[$id].Foreground = $brushBadgeOk
         } else {
@@ -738,11 +762,17 @@ $btnInstall.Add_Click({
         ) | Out-Null
         return
     }
+    $selectedBackend = Get-SelectedSdCppBackend
+    Save-LastTarget -Folder $folder -Backend $selectedBackend
     $argsList = @("-Target", "`"$folder`"", "-Addons", ($selectedIds -join ","))
     if ($chkPip.IsChecked -eq $true) { $argsList += "-InstallPip" }
-    if ($chkDownloadBin.IsChecked -eq $true) { $argsList += "-DownloadBinaries" }
+    if ($chkDownloadBin.IsChecked -eq $true) {
+        $argsList += "-DownloadBinaries"
+        $argsList += "-SdCppBackend"
+        $argsList += $selectedBackend
+    }
     if ($chkSmoke.IsChecked -eq $true) { $argsList += "-SmokeTest" }
-    Invoke-InstallerAsync -Arguments $argsList -ActionLabel "Установка аддонов ($($selectedIds -join ', '))"
+    Invoke-InstallerAsync -Arguments $argsList -ActionLabel "Установка аддонов ($($selectedIds -join ', '), SD.cpp: $selectedBackend)"
 })
 
 $btnVerify.Add_Click({
@@ -792,6 +822,16 @@ $window.Add_Closing({
 })
 
 # Initialize
+$savedSettings = Load-SavedSettings
+if ($savedSettings -and $savedSettings.PSObject.Properties["sdcpp_backend"]) {
+    $savedBe = [string]$savedSettings.sdcpp_backend
+    for ($i = 0; $i -lt $cmbSdCppBackend.Items.Count; $i++) {
+        if ([string]$cmbSdCppBackend.Items[$i].Tag -eq $savedBe) {
+            $cmbSdCppBackend.SelectedIndex = $i
+            break
+        }
+    }
+}
 $initialTarget = Find-DefaultChaiNNerTarget
 if (-not [string]::IsNullOrWhiteSpace($initialTarget)) {
     $txtTarget.Text = $initialTarget

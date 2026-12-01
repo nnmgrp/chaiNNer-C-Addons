@@ -21,11 +21,11 @@ ENV_VAR = "CHAINNER_SDCPP_DIR"
 
 _PACKAGE_BIN = Path(__file__).resolve().parents[1] / "bin"
 _PROJECT_BIN = Path(__file__).resolve().parents[2] / "bin"
-_FALLBACK_DIR = Path(r"G:\QuantFunc-WebUI\bin\windows\sd_cpp")
 
 # Keep ``os.add_dll_directory`` handles alive for the whole process. Dropping them
-# lets Windows forget where ggml*.dll lives (WinError 126 on dependency load).
+# lets Windows forget where ggml*.dll / cudart64_12.dll live (WinError 126).
 _DLL_DIR_HANDLES: list[object] = []
+_REGISTERED_DLL_DIRS: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -43,7 +43,52 @@ def _candidate_directories() -> list[Path]:
     env_value = os.environ.get(ENV_VAR)
     if env_value:
         return [Path(env_value)]
-    return [_PACKAGE_BIN, _PROJECT_BIN, _FALLBACK_DIR]
+    return [_PACKAGE_BIN, _PROJECT_BIN]
+
+
+def _register_dll_dir(directory: Path) -> None:
+    if os.name != "nt":
+        return
+    key = str(directory).lower()
+    if key in _REGISTERED_DLL_DIRS or not directory.is_dir():
+        return
+    try:
+        handle = os.add_dll_directory(str(directory))
+    except (AttributeError, OSError) as exc:  # pragma: no cover - old Python
+        logger.warning("os.add_dll_directory failed for %s: %s", directory, exc)
+    else:
+        _DLL_DIR_HANDLES.append(handle)
+        _REGISTERED_DLL_DIRS.add(key)
+
+
+def _find_cuda12_runtime_dirs() -> list[Path]:
+    """Locate system CUDA 12 bin directories so ggml-cuda.dll loads cleanly."""
+
+    candidates: list[Path] = []
+    for env_key, env_val in os.environ.items():
+        if not env_val:
+            continue
+        upper = env_key.upper()
+        if upper == "CUDA_PATH" or upper.startswith("CUDA_PATH_V12"):
+            candidates.append(Path(env_val) / "bin")
+    for part in os.environ.get("PATH", "").split(os.pathsep):
+        part = part.strip()
+        if part:
+            candidates.append(Path(part))
+
+    found: list[Path] = []
+    seen: set[str] = set()
+    for folder in candidates:
+        key = str(folder).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if (folder / "cudart64_12.dll").is_file():
+                found.append(folder)
+        except OSError:
+            continue
+    return found
 
 
 def find_dll_path() -> Path | None:
@@ -73,12 +118,14 @@ def find_dll_path() -> Path | None:
 
 def _load_library(path: Path) -> object:
     if os.name == "nt":
-        try:
-            handle = os.add_dll_directory(str(path.parent))
-        except (AttributeError, OSError) as exc:  # pragma: no cover - old Python
-            logger.warning("os.add_dll_directory failed for %s: %s", path.parent, exc)
-        else:
-            _DLL_DIR_HANDLES.append(handle)
+        _register_dll_dir(path.parent)
+        # If this is a CUDA 12 build without bundled cudart64_12.dll, expose
+        # the system CUDA 12 Toolkit bin dir (ctypes default winmode ignores PATH).
+        if (path.parent / "ggml-cuda.dll").is_file() and not (
+            path.parent / "cudart64_12.dll"
+        ).is_file():
+            for cuda_dir in _find_cuda12_runtime_dirs():
+                _register_dll_dir(cuda_dir)
     # stable-diffusion.h is cdecl, so CDLL (not WinDLL). The default winmode keeps
     # LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, which is what makes add_dll_directory work;
     # passing winmode=0 would drop those flags and break ggml*.dll discovery.

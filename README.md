@@ -17,7 +17,7 @@
    - Отметьте галочками нужные аддоны.
    - При необходимости включите:
      - **«Установить Python-зависимости»** — сам поставит `kandinsky-image-sr[gguf]` во встроенный Python портативки;
-     - **«Докачать бинарники (DLL) из GitHub Releases»** — сам подтянет DLL (если опубликованы в релизе) или возьмёт их из локальной папки `addons\sdcpp\bin\`.
+     - **«Скачать официальные DLL SD.cpp (C API v2)»** — сам скачает свежую `stable-diffusion.dll` (C API v2) из официального релиза `leejet/stable-diffusion.cpp` с выбором бэкенда (`CUDA 12` / `Vulkan` / `CPU`) и сохранит в локальный кэш (`%LOCALAPPDATA%\chaiNNer-C-Addons\bin-cache\`), чтобы при обновлениях `chaiNNer-C` не качать повторно. Если выбран `CUDA 12` и в системе уже стоит CUDA 12 Toolkit, лишние 563 MB `cudart` не скачиваются.
    - Нажмите **«Установить / Обновить»** и запустите `chaiNNer-C`.
 4. Чтобы полностью удалить все аддоны без следов — нажмите **«Удалить все аддоны»** в менеджере (или запустите `uninstall.bat`).
 
@@ -70,6 +70,8 @@
 - `mmproj-Qwen3-VL-8B-F16.gguf` (Vision projector → `llm_vision_path`)
 
 Затем выберите эту папку в `Load Generative Model`, подключите `Apply LoRA` с `sr_lora.safetensors` (из [DiffSynth-Studio/Qwen-Image-2.1-SR](https://modelscope.ai/models/DiffSynth-Studio/Qwen-Image-2.1-SR)) и передайте в `Process Image`.
+
+> **Куда класть LoRA-адаптеры?** Можно сложить их в подпапку `loras\` прямо внутри папки модели (например, `Qwen-Image-2.1-GGUF\loras\sr_lora.safetensors`) или в общую папку `models\loras\`. `Load Generative Model` (`spandrel_diff`) автоматически игнорирует папку `loras\` и файлы с `lora` в имени при поиске базовой модели, а подключаете нужный адаптер вы через ноду `Apply LoRA (SD.cpp)`.
 
 > Примечание: `Template-DetailScale` из `DiffSynth-Studio` — отдельный PyTorch-механизм `TemplatePipeline` и не поддерживается в `stable-diffusion.cpp`. В `SD.cpp` работает связка базовой `Qwen-Image-2.1` + `mmproj` + `ref_images` + `sr_lora.safetensors`.
 

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 from api import NodeContext
-from nodes.groups import seed_group
+from nodes.condition import Condition
+from nodes.groups import if_group, seed_group
 from nodes.properties.inputs import (
     BoolInput,
     EnumInput,
@@ -85,31 +86,34 @@ def make_backend_input() -> EnumInput:
             precision=0,
             unit="x",
         ),
-        NumberInput("Creativity (PyTorch SR)", min=0, max=8, default=4),
-        BoolInput("Use Model Card Defaults", default=False),
+        BoolInput("Use Model Card Defaults", default=True),
+        if_group(Condition.bool(4, False))(
+            NumberInput("Creativity (PyTorch SR)", min=0, max=8, default=4),
+            NumberInput("Steps", min=1, max=100, default=20),
+            SliderInput(
+                "CFG Scale",
+                min=1.0,
+                max=20.0,
+                default=4.0,
+                precision=1,
+                step=0.5,
+            ),
+            SliderInput(
+                "Denoise Strength",
+                min=0.0,
+                max=1.0,
+                default=0.35,
+                precision=2,
+                step=0.05,
+            ),
+            EnumInput(SdSampler, "Sampler", default=SdSampler.EULER),
+        ),
         TextInput("Prompt", multiline=True, default="", allow_empty_string=True),
         TextInput(
             "Negative Prompt",
             multiline=True,
             default="",
             allow_empty_string=True,
-        ),
-        NumberInput("Steps", min=1, max=100, default=20),
-        SliderInput(
-            "CFG Scale",
-            min=1.0,
-            max=20.0,
-            default=4.0,
-            precision=1,
-            step=0.5,
-        ),
-        SliderInput(
-            "Denoise Strength",
-            min=0.0,
-            max=1.0,
-            default=0.35,
-            precision=2,
-            step=0.05,
         ),
         EnumInput(
             ImageInputMode,
@@ -121,7 +125,6 @@ def make_backend_input() -> EnumInput:
                 ImageInputMode.REF_IMAGE: "Ref Image (Qwen-Image / Edit / SR)",
             },
         ),
-        EnumInput(SdSampler, "Sampler", default=SdSampler.EULER),
         seed_group(SeedInput()),
         NumberInput(
             "Tile Size (0 = full)",
@@ -149,15 +152,15 @@ def process_image_node(
     model: DiffusionModelSpec,
     backend: BackendMode,
     scale: int,
-    creativity: int,
     use_card_defaults: bool,
-    prompt: str,
-    negative_prompt: str,
+    creativity: int,
     steps: int,
     cfg_scale: float,
     denoise_strength: float,
-    input_mode: ImageInputMode,
     sampler: SdSampler,
+    prompt: str,
+    negative_prompt: str,
+    input_mode: ImageInputMode,
     seed: Seed,
     tile_size: int,
 ) -> np.ndarray:

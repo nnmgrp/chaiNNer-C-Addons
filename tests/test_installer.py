@@ -157,11 +157,14 @@ def test_installer_check_status_and_full_dry_run(tmp_path: Path) -> None:
         str(portable),
         "-InstallPip",
         "-DownloadBinaries",
+        "-SdCppBackend",
+        "vulkan",
         "-SmokeTest",
         "-DryRun",
     )
     assert dry.returncode == 0, dry.stderr + dry.stdout
     assert "[DRY-RUN]" in dry.stdout
+    assert "vulkan" in dry.stdout.lower()
 
 
 def test_winforms_manager_builds_ui_in_check_only_mode(tmp_path: Path) -> None:

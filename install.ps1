@@ -24,6 +24,9 @@ param(
 
     [switch]$DownloadBinaries,
 
+    [ValidateSet("cuda12", "vulkan", "cpu")]
+    [string]$SdCppBackend = "cuda12",
+
     [switch]$SmokeTest,
 
     [switch]$VerifyOnly,
@@ -446,6 +449,61 @@ function Install-OptionalPipPackages {
     }
 }
 
+function Find-SystemCuda12RuntimeDir {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in (Get-ChildItem Env:)) {
+        $name = [string]$entry.Name
+        if ($name -ieq "CUDA_PATH" -or $name -like "CUDA_PATH_V12*") {
+            if (-not [string]::IsNullOrWhiteSpace([string]$entry.Value)) {
+                $candidates.Add((Join-Path ([string]$entry.Value) "bin"))
+            }
+        }
+    }
+    foreach ($part in ($env:PATH -split ";")) {
+        if (-not [string]::IsNullOrWhiteSpace($part)) {
+            $candidates.Add($part.Trim())
+        }
+    }
+    foreach ($dir in ($candidates | Select-Object -Unique)) {
+        if ((Test-Path -LiteralPath (Join-Path $dir "cudart64_12.dll") -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $dir "cublas64_12.dll") -PathType Leaf)) {
+            return $dir
+        }
+    }
+    return $null
+}
+
+function Copy-DllsFromDirectory {
+    param(
+        [string]$SourceDir,
+        [string]$DestDir
+    )
+    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+    $dlls = @(Get-ChildItem -LiteralPath $SourceDir -Recurse -File -Filter "*.dll")
+    foreach ($dll in $dlls) {
+        Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $DestDir $dll.Name) -Force
+    }
+    return $dlls.Count
+}
+
+function Invoke-FastFileDownload {
+    param(
+        [string]$Url,
+        [string]$OutFile,
+        [int]$TimeoutSec = 600
+    )
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $prevProgress = $ProgressPreference
+    try {
+        # Disabling PS 5.1 progress bar speeds up large downloads by ~10x.
+        $ProgressPreference = "SilentlyContinue"
+        $headers = @{ "User-Agent" = "chaiNNer-C-Addons-Installer" }
+        Invoke-WebRequest -Uri $Url -OutFile $OutFile -Headers $headers -UseBasicParsing -TimeoutSec $TimeoutSec
+    } finally {
+        $ProgressPreference = $prevProgress
+    }
+}
+
 function Download-AddonBinaryAsset {
     param(
         [object]$Addon,
@@ -456,7 +514,122 @@ function Download-AddonBinaryAsset {
     }
     $binMeta = $Addon.binary_release
     $targetDir = Join-Path $AddonDestDir ([string]$binMeta.target_subdir)
-    $requiredFile = Join-Path $targetDir ([string]$binMeta.required_file)
+    $requiredFileName = [string]$binMeta.required_file
+    $requiredFile = Join-Path $targetDir $requiredFileName
+    $provider = if ($binMeta.PSObject.Properties["provider"]) { [string]$binMeta.provider } else { "pack_release" }
+
+    if ($provider -eq "upstream_sdcpp") {
+        $backend = if (-not [string]::IsNullOrWhiteSpace($SdCppBackend)) { $SdCppBackend } else { [string]$binMeta.default_backend }
+        $cacheRoot = Join-Path $env:LOCALAPPDATA "chaiNNer-C-Addons\bin-cache\$($Addon.id)\$backend"
+        $cacheRequired = Join-Path $cacheRoot $requiredFileName
+        $cacheMarker = Join-Path $cacheRoot ".sdcpp_backend"
+        $targetMarker = Join-Path $targetDir ".sdcpp_backend"
+
+        # Fast path 1: already present in targetDir with the requested backend
+        if ((Test-Path -LiteralPath $requiredFile -PathType Leaf) -and
+            (Test-Path -LiteralPath $targetMarker -PathType Leaf)) {
+            $curTag = (Get-Content -LiteralPath $targetMarker -Raw -Encoding UTF8).Trim()
+            if ($curTag.StartsWith("$backend|")) {
+                Write-LogLine "[BIN] Present ($curTag): $requiredFile"
+                return
+            }
+        }
+
+        # Fast path 2: cached locally from an earlier download (survives chaiNNer-C upgrades)
+        if ((Test-Path -LiteralPath $cacheRequired -PathType Leaf) -and
+            (Test-Path -LiteralPath $cacheMarker -PathType Leaf)) {
+            if ($DryRun) {
+                Write-LogLine "[DRY-RUN] Restore cached SD.cpp ($backend) DLLs: $cacheRoot -> $targetDir"
+                return
+            }
+            $copied = Copy-DllsFromDirectory -SourceDir $cacheRoot -DestDir $targetDir
+            Copy-Item -LiteralPath $cacheMarker -Destination $targetMarker -Force
+            $tagInfo = (Get-Content -LiteralPath $cacheMarker -Raw -Encoding UTF8).Trim()
+            Write-LogLine "[BIN] Restored $copied cached DLL(s) ($tagInfo) -> $targetDir"
+            return
+        }
+
+        $upstreamRepo = [string]$binMeta.upstream_repo
+        $pattern = [string]$binMeta.asset_patterns.$backend
+        if ([string]::IsNullOrWhiteSpace($upstreamRepo) -or [string]::IsNullOrWhiteSpace($pattern)) {
+            Write-LogLine "[WARN] Unsupported SD.cpp backend '$backend' in addons.json."
+            return
+        }
+
+        if ($DryRun) {
+            Write-LogLine "[DRY-RUN] Fetch latest release of '$upstreamRepo' matching '$pattern' -> $targetDir"
+            return
+        }
+
+        Write-LogLine "[BIN] Checking latest GitHub release of $upstreamRepo (backend: $backend)..."
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $headers = @{ "User-Agent" = "chaiNNer-C-Addons-Installer" }
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$upstreamRepo/releases/latest" -Headers $headers -TimeoutSec 20
+            $tagName = [string]$release.tag_name
+            $asset = @($release.assets | Where-Object { $_.name -like $pattern }) | Select-Object -First 1
+            if (-not $asset) {
+                Write-LogLine "[WARN] Release '$tagName' of $upstreamRepo has no asset matching '$pattern'."
+                return
+            }
+
+            $sizeMb = [math]::Round(($asset.size / 1MB), 1)
+            $tempId = [Guid]::NewGuid().ToString("N")
+            $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) "sdcpp-$backend-$tempId.zip"
+            $tempExtract = Join-Path ([System.IO.Path]::GetTempPath()) "sdcpp-$backend-$tempId"
+            try {
+                Write-LogLine "[BIN] Downloading $($asset.name) ($sizeMb MB) from $upstreamRepo ($tagName)..."
+                Invoke-FastFileDownload -Url $asset.browser_download_url -OutFile $tempZip
+                Write-LogLine "[BIN] Extracting DLL files..."
+                Expand-Archive -LiteralPath $tempZip -DestinationPath $tempExtract -Force
+
+                if (Test-Path -LiteralPath $cacheRoot) {
+                    Remove-Item -LiteralPath $cacheRoot -Recurse -Force
+                }
+                New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
+                $dllCount = Copy-DllsFromDirectory -SourceDir $tempExtract -DestDir $cacheRoot
+
+                # For CUDA 12 builds, check if system CUDA 12 runtime is present; otherwise fetch cudart zip.
+                if ($backend -eq "cuda12" -and -not (Test-Path -LiteralPath (Join-Path $cacheRoot "cudart64_12.dll") -PathType Leaf)) {
+                    $sysCuda = Find-SystemCuda12RuntimeDir
+                    if ($sysCuda) {
+                        Write-LogLine "[BIN] System CUDA 12 runtime found ($sysCuda) — skipping cudart download."
+                    } elseif ($binMeta.PSObject.Properties["cuda_runtime_asset"] -and -not [string]::IsNullOrWhiteSpace([string]$binMeta.cuda_runtime_asset)) {
+                        $cudartName = [string]$binMeta.cuda_runtime_asset
+                        $cudartAsset = @($release.assets | Where-Object { $_.name -eq $cudartName }) | Select-Object -First 1
+                        if ($cudartAsset) {
+                            $rtMb = [math]::Round(($cudartAsset.size / 1MB), 1)
+                            $rtZip = Join-Path ([System.IO.Path]::GetTempPath()) "sdcpp-cudart-$tempId.zip"
+                            $rtExtract = Join-Path ([System.IO.Path]::GetTempPath()) "sdcpp-cudart-$tempId"
+                            try {
+                                Write-LogLine "[BIN] System CUDA 12 runtime not found; downloading $cudartName ($rtMb MB)..."
+                                Invoke-FastFileDownload -Url $cudartAsset.browser_download_url -OutFile $rtZip
+                                Expand-Archive -LiteralPath $rtZip -DestinationPath $rtExtract -Force
+                                $rtCount = Copy-DllsFromDirectory -SourceDir $rtExtract -DestDir $cacheRoot
+                                $dllCount += $rtCount
+                                Write-LogLine "[BIN] Added $rtCount CUDA 12 runtime DLL(s)."
+                            } finally {
+                                if (Test-Path -LiteralPath $rtZip) { Remove-Item -LiteralPath $rtZip -Force -ErrorAction SilentlyContinue }
+                                if (Test-Path -LiteralPath $rtExtract) { Remove-Item -LiteralPath $rtExtract -Recurse -Force -ErrorAction SilentlyContinue }
+                            }
+                        }
+                    }
+                }
+
+                $markerText = "$backend|$tagName"
+                Write-Utf8NoBom -Path $cacheMarker -Content $markerText
+                $copiedTarget = Copy-DllsFromDirectory -SourceDir $cacheRoot -DestDir $targetDir
+                Copy-Item -LiteralPath $cacheMarker -Destination $targetMarker -Force
+                Write-LogLine "[BIN] Installed $copiedTarget DLL(s) ($markerText) -> $targetDir"
+            } finally {
+                if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue }
+                if (Test-Path -LiteralPath $tempExtract) { Remove-Item -LiteralPath $tempExtract -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+        } catch {
+            Write-LogLine "[WARN] Could not download SD.cpp ($backend) from $upstreamRepo ($($_.Exception.Message)). You can retry or switch to Vulkan/CPU."
+        }
+        return
+    }
 
     if (Test-Path -LiteralPath $requiredFile -PathType Leaf) {
         Write-LogLine "[BIN] Present: $requiredFile"
@@ -487,7 +660,7 @@ function Download-AddonBinaryAsset {
         $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) ("chainner-addon-" + [Guid]::NewGuid().ToString("N") + ".zip")
         try {
             Write-LogLine "[BIN] Downloading $($asset.browser_download_url)..."
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tempZip -Headers $headers -UseBasicParsing -TimeoutSec 120
+            Invoke-FastFileDownload -Url $asset.browser_download_url -OutFile $tempZip
             $expectedSha = [string]$binMeta.sha256
             if (-not [string]::IsNullOrWhiteSpace($expectedSha)) {
                 $actualSha = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -642,7 +815,7 @@ function Invoke-SmokeTest {
 
         # Pass arguments via environment variables so Windows PowerShell 5.1
         # never strips double quotes inside python -c strings.
-        $pyCode = "import importlib, os, sys; from api import registry; importlib.import_module(os.environ['CHAINNER_SMOKE_HOST']); importlib.import_module(os.environ['CHAINNER_SMOKE_EP']); registry._refresh_nodes(); expected = [x for x in os.environ['CHAINNER_SMOKE_EXPECTED'].split(',') if x]; missing = [s for s in expected if s not in registry.nodes]; sd_init = os.path.join(os.environ['CHAINNER_SMOKE_SRC'], '_chainner_addons', 'spandrel_diff', '__init__.py'); sd_cards = len(importlib.import_module('_chainner_addons.spandrel_diff').load_registry().cards) if os.path.isfile(sd_init) else -1; print('SPANDREL_DIFF OK:', sd_cards, 'cards') if sd_cards >= 0 else None; print('MISSING NODES:', missing) if missing else print('SMOKE OK:', expected); sys.exit(2 if (missing or sd_cards == 0) else 0)"
+        $pyCode = "import importlib, os, sys; from api import registry; importlib.import_module(os.environ['CHAINNER_SMOKE_HOST']); importlib.import_module(os.environ['CHAINNER_SMOKE_EP']); registry._refresh_nodes(); expected = [x for x in os.environ['CHAINNER_SMOKE_EXPECTED'].split(',') if x]; missing = [s for s in expected if s not in registry.nodes]; sd_init = os.path.join(os.environ['CHAINNER_SMOKE_SRC'], '_chainner_addons', 'spandrel_diff', '__init__.py'); sd_cards = len(importlib.import_module('_chainner_addons.spandrel_diff').load_registry().cards) if os.path.isfile(sd_init) else -1; print('SPANDREL_DIFF OK:', sd_cards, 'cards') if sd_cards >= 0 else None; dll_path = os.path.join(os.environ['CHAINNER_SMOKE_SRC'], '_chainner_addons', 'sdcpp', 'bin', 'stable-diffusion.dll'); loader_mod = importlib.import_module('_chainner_addons.sdcpp.abi.loader') if os.path.isfile(dll_path) else None; v2_ok = loader_mod.has_sdcpp_v2(refresh=True) if loader_mod is not None else None; print('SDCPP_V2 OK: commit=' + loader_mod.get_api().commit()) if v2_ok else (print('SDCPP_V2 WARN:', loader_mod.probe_error()) if v2_ok is False else None); print('MISSING NODES:', missing) if missing else print('SMOKE OK:', expected); sys.exit(2 if (missing or sd_cards == 0) else 0)"
 
         $prevPythonPath = $env:PYTHONPATH
         $prevUtf8 = $env:PYTHONUTF8
@@ -703,10 +876,16 @@ if ($CheckStatus) {
     foreach ($addon in @($PackManifest.addons)) {
         $isInstalled = $installedIds -contains ([string]$addon.id)
         $hasBinary = $null
+        $binaryBackend = $null
         if ($addon.PSObject.Properties["binary_release"] -and $null -ne $addon.binary_release) {
             $binSub = [string]$addon.binary_release.target_subdir
             $reqFile = [string]$addon.binary_release.required_file
-            $instBin = Join-Path (Join-Path (Join-Path $NamespaceDir ([string]$addon.target_subpackage)) $binSub) $reqFile
+            $instBinDir = Join-Path (Join-Path $NamespaceDir ([string]$addon.target_subpackage)) $binSub
+            $instBin = Join-Path $instBinDir $reqFile
+            $markerPath = Join-Path $instBinDir ".sdcpp_backend"
+            if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+                $binaryBackend = ((Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8).Trim() -split "\|")[0]
+            }
             $repoBin = if ($addon.PSObject.Properties["bin_dir"]) {
                 Join-Path (Join-Path $RepoRoot ([string]$addon.bin_dir)) $reqFile
             } else { "" }
@@ -715,12 +894,13 @@ if ($CheckStatus) {
             )
         }
         $addonStatuses += [ordered]@{
-            id         = [string]$addon.id
-            stage      = [int]$addon.stage
-            status     = [string]$addon.status
-            title      = [string]$addon.title
-            installed  = $isInstalled
-            has_binary = $hasBinary
+            id             = [string]$addon.id
+            stage          = [int]$addon.stage
+            status         = [string]$addon.status
+            title          = [string]$addon.title
+            installed      = $isInstalled
+            has_binary     = $hasBinary
+            binary_backend = $binaryBackend
         }
     }
 

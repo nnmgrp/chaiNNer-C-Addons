@@ -105,7 +105,7 @@ def test_process_output_scales_with_scale_input() -> None:
     assert process_node.node_context is True
     assert process_node.inputs[3].label == "Scale"
     assert "Use Model Card Defaults" in by_label
-    assert not by_label["Use Model Card Defaults"].default
+    assert bool(by_label["Use Model Card Defaults"].default) is True
     assert process_node.outputs[0].channels == 3
     output_type = str(process_node.outputs[0].output_type)
     assert "Input0.width * Input3" in output_type
