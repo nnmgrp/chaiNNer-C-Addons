@@ -1,9 +1,7 @@
 ﻿<#
 .SYNOPSIS
-    Windows GUI manager for chaiNNer-C-Addons (WinForms, zero external dependencies).
-    Lets users pick a Rift73/chaiNNer-C folder, toggle addons from addons.json,
-    install/update with optional pip dependencies & GitHub Release binaries,
-    run a smoke-test, or cleanly uninstall without touching upstream files.
+    Modern WPF GUI manager for chaiNNer-C-Addons (DirectX hardware-accelerated,
+    flicker-free, DPI/AA-crisp, zero external dependencies on Windows 10/11).
 #>
 [CmdletBinding()]
 param(
@@ -14,33 +12,10 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-
-# Enable crisp DPI rendering and flicker-free scrolling on WinForms.
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-using System.Windows.Forms;
-
-public static class AddonUiNative {
-    [DllImport("user32.dll")]
-    public static extern bool SetProcessDPIAware();
-}
-
-public class BufferedFlowPanel : FlowLayoutPanel {
-    public BufferedFlowPanel() {
-        this.DoubleBuffered = true;
-        this.ResizeRedraw = true;
-    }
-}
-"@
-
-try {
-    [void][AddonUiNative]::SetProcessDPIAware()
-    [System.Windows.Forms.Application]::EnableVisualStyles()
-} catch {
-}
 
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ManifestPath = Join-Path $RepoRoot "addons.json"
@@ -66,9 +41,7 @@ function Load-SavedSettings {
 
 function Save-LastTarget {
     param([string]$Folder)
-    if ([string]::IsNullOrWhiteSpace($Folder)) {
-        return
-    }
+    if ([string]::IsNullOrWhiteSpace($Folder)) { return }
     try {
         New-Item -ItemType Directory -Force -Path $SettingsDir | Out-Null
         $data = [ordered]@{ last_target = $Folder } | ConvertTo-Json
@@ -124,9 +97,7 @@ function Find-DefaultChaiNNerTarget {
 
 function Get-TargetStatus {
     param([string]$FolderPath)
-    if (-not (Test-ChaiNNerFolder $FolderPath)) {
-        return $null
-    }
+    if (-not (Test-ChaiNNerFolder $FolderPath)) { return $null }
     try {
         $jsonText = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $InstallerScript -Target $FolderPath -CheckStatus 2>$null
         if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($jsonText -join ""))) {
@@ -137,304 +108,321 @@ function Get-TargetStatus {
     return $null
 }
 
-# ------------------------------------------------------------------ WinForms UI
+function New-Brush {
+    param([string]$Hex)
+    return ([System.Windows.Media.BrushConverter]::new()).ConvertFromString($Hex)
+}
 
-$fontRegular = New-Object System.Drawing.Font("Segoe UI", 9.5)
-$fontBold = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
-$fontTitle = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
-$fontSmall = New-Object System.Drawing.Font("Segoe UI", 8.75)
-$fontMono = New-Object System.Drawing.Font("Consolas", 9)
+# ------------------------------------------------------------------ WPF XAML UI
 
-$form = New-Object System.Windows.Forms.Form
-$form.Text = "chaiNNer-C Addons Manager"
-$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
-$form.Size = New-Object System.Drawing.Size(820, 720)
-$form.MinimumSize = New-Object System.Drawing.Size(700, 620)
-$form.StartPosition = "CenterScreen"
-$form.Font = $fontRegular
-$form.Padding = New-Object System.Windows.Forms.Padding(12)
+[xml]$xaml = @"
+<Window
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="chaiNNer-C Addons Manager"
+    Width="840" Height="740"
+    MinWidth="680" MinHeight="620"
+    WindowStartupLocation="CenterScreen"
+    Background="#161920"
+    Foreground="#E6EAF2"
+    FontFamily="Segoe UI"
+    FontSize="13"
+    UseLayoutRounding="True"
+    SnapsToDevicePixels="True"
+    TextOptions.TextFormattingMode="Display"
+    TextOptions.TextRenderingMode="ClearType">
 
-$rootLayout = New-Object System.Windows.Forms.TableLayoutPanel
-$rootLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
-$rootLayout.ColumnCount = 1
-$rootLayout.RowCount = 6
-[void]$rootLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 58)))
-[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 42)))
-$form.Controls.Add($rootLayout)
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="#252A36"/>
+            <Setter Property="Foreground" Value="#E6EAF2"/>
+            <Setter Property="BorderBrush" Value="#363D4E"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="14,7"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#2F3646"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#4B556B"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#1E232E"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
 
-# Row 0: Header
-$headerPanel = New-Object System.Windows.Forms.FlowLayoutPanel
-$headerPanel.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
-$headerPanel.WrapContents = $false
-$headerPanel.AutoSize = $true
-$headerPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
-$headerPanel.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 6)
+        <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="#2563EB"/>
+            <Setter Property="BorderBrush" Value="#3B82F6"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#3B82F6"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#1D4ED8"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
 
-$lblTitle = New-Object System.Windows.Forms.Label
-$lblTitle.Text = "chaiNNer-C Addons Manager (для Rift73 v0.3.14+)"
-$lblTitle.Font = $fontTitle
-$lblTitle.AutoSize = $true
-$headerPanel.Controls.Add($lblTitle)
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#E6EAF2"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Cursor" Value="Hand"/>
+        </Style>
+    </Window.Resources>
 
-$lblSub = New-Object System.Windows.Forms.Label
-$lblSub.Text = "Аддитивная установка поверх портативной сборки — оригинальные файлы chaiNNer-C не изменяются."
-$lblSub.ForeColor = [System.Drawing.Color]::DimGray
-$lblSub.AutoSize = $true
-$lblSub.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
-$headerPanel.Controls.Add($lblSub)
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*" MinHeight="220"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="155" MinHeight="110"/>
+        </Grid.RowDefinitions>
 
-$rootLayout.Controls.Add($headerPanel, 0, 0)
+        <!-- Row 0: Header -->
+        <StackPanel Grid.Row="0" Margin="0,0,0,14">
+            <TextBlock Text="chaiNNer-C Addons Manager" FontSize="20" FontWeight="SemiBold" Foreground="#F3F6FC"/>
+            <TextBlock Text="Аддитивный установщик поверх портативной сборки Rift73 v0.3.14+ — оригинальные файлы не изменяются."
+                       Foreground="#94A0B8" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap"/>
+        </StackPanel>
 
-# Row 1: Target folder picker
-$grpTarget = New-Object System.Windows.Forms.GroupBox
-$grpTarget.Text = "1. Папка с chaiNNer-C (портативная сборка Rift73)"
-$grpTarget.Dock = [System.Windows.Forms.DockStyle]::Fill
-$grpTarget.AutoSize = $true
-$grpTarget.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 8)
-$grpTarget.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+        <!-- Row 1: Target folder -->
+        <Border Grid.Row="1" Background="#1D212B" BorderBrush="#2D3342" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
 
-$targetGrid = New-Object System.Windows.Forms.TableLayoutPanel
-$targetGrid.Dock = [System.Windows.Forms.DockStyle]::Fill
-$targetGrid.AutoSize = $true
-$targetGrid.ColumnCount = 2
-$targetGrid.RowCount = 2
-[void]$targetGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$targetGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$targetGrid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$targetGrid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+                <TextBlock Grid.Row="0" Grid.ColumnSpan="2" Text="1. Папка с chaiNNer-C (портативная сборка Rift73)"
+                           FontWeight="SemiBold" Foreground="#CFD6E6" Margin="0,0,0,8"/>
 
-$txtTarget = New-Object System.Windows.Forms.TextBox
-$txtTarget.Dock = [System.Windows.Forms.DockStyle]::Fill
-$txtTarget.Margin = New-Object System.Windows.Forms.Padding(0, 4, 8, 4)
-$targetGrid.Controls.Add($txtTarget, 0, 0)
+                <TextBox x:Name="TxtTarget" Grid.Row="1" Grid.Column="0"
+                         Background="#12151B" Foreground="#E6EAF2" BorderBrush="#343B4D" BorderThickness="1"
+                         Padding="10,6" VerticalContentAlignment="Center" Margin="0,0,10,0"/>
+                <Button x:Name="BtnBrowse" Grid.Row="1" Grid.Column="1" Content="Обзор..." MinWidth="96"/>
 
-$btnBrowse = New-Object System.Windows.Forms.Button
-$btnBrowse.Text = "Обзор..."
-$btnBrowse.AutoSize = $true
-$btnBrowse.MinimumSize = New-Object System.Drawing.Size(96, 28)
-$btnBrowse.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 4)
-$targetGrid.Controls.Add($btnBrowse, 1, 0)
+                <TextBlock x:Name="LblTargetStatus" Grid.Row="2" Grid.ColumnSpan="2"
+                           FontSize="12" Margin="0,8,0,0" TextWrapping="Wrap"/>
+            </Grid>
+        </Border>
 
-$lblTargetStatus = New-Object System.Windows.Forms.Label
-$lblTargetStatus.AutoSize = $true
-$lblTargetStatus.Dock = [System.Windows.Forms.DockStyle]::Fill
-$lblTargetStatus.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
-$targetGrid.Controls.Add($lblTargetStatus, 0, 1)
-$targetGrid.SetColumnSpan($lblTargetStatus, 2)
+        <!-- Row 2: Addons list -->
+        <Border Grid.Row="2" Background="#1D212B" BorderBrush="#2D3342" BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
 
-$grpTarget.Controls.Add($targetGrid)
-$rootLayout.Controls.Add($grpTarget, 0, 1)
+                <TextBlock Grid.Row="0" Text="2. Выберите аддоны (из addons.json)"
+                           FontWeight="SemiBold" Foreground="#CFD6E6" Margin="0,0,0,10"/>
 
-# Row 2: Addons checklist (DPI-safe FlowLayoutPanel with auto-sized cards)
-$grpAddons = New-Object System.Windows.Forms.GroupBox
-$grpAddons.Text = "2. Выберите аддоны (из addons.json)"
-$grpAddons.Dock = [System.Windows.Forms.DockStyle]::Fill
-$grpAddons.Padding = New-Object System.Windows.Forms.Padding(8, 8, 8, 8)
-$grpAddons.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+                <ScrollViewer Grid.Row="1"
+                              VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled"
+                              CanContentScroll="False"
+                              PanningMode="VerticalOnly">
+                    <StackPanel x:Name="AddonsHost" Margin="0,0,6,0"/>
+                </ScrollViewer>
+            </Grid>
+        </Border>
 
-$pnlAddons = New-Object BufferedFlowPanel
-$pnlAddons.Dock = [System.Windows.Forms.DockStyle]::Fill
-$pnlAddons.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
-$pnlAddons.WrapContents = $false
-$pnlAddons.AutoScroll = $true
-$pnlAddons.Padding = New-Object System.Windows.Forms.Padding(4, 4, 4, 4)
-$pnlAddons.BackColor = [System.Drawing.SystemColors]::Window
-$grpAddons.Controls.Add($pnlAddons)
+        <!-- Row 3: Options -->
+        <Border Grid.Row="3" Background="#1D212B" BorderBrush="#2D3342" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,12">
+            <StackPanel>
+                <TextBlock Text="3. Дополнительные действия" FontWeight="SemiBold" Foreground="#CFD6E6" Margin="0,0,0,8"/>
+                <CheckBox x:Name="ChkPip" Margin="0,0,0,6"
+                          Content="Установить Python-зависимости во встроенный Python (например, Kandinsky ImageSR)"/>
+                <WrapPanel>
+                    <CheckBox x:Name="ChkDownloadBin" IsChecked="True" Margin="0,0,22,2"
+                              Content="Докачать бинарники (DLL) из GitHub Releases, если их нет локально"/>
+                    <CheckBox x:Name="ChkSmoke" IsChecked="True" Margin="0,0,0,2"
+                              Content="Проверить импорт после установки"/>
+                </WrapPanel>
+            </StackPanel>
+        </Border>
 
+        <!-- Row 4: Action buttons -->
+        <Grid Grid.Row="4" Margin="0,0,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <Button x:Name="BtnInstall" Grid.Column="0" Style="{StaticResource PrimaryButton}"
+                    Content="Установить / Обновить" Margin="0,0,10,0" MinWidth="185"/>
+            <Button x:Name="BtnVerify" Grid.Column="1" Content="Проверить установку" Margin="0,0,10,0" MinWidth="160"/>
+            <Button x:Name="BtnUninstall" Grid.Column="2" Content="Удалить все аддоны" Margin="0,0,10,0" MinWidth="155"/>
+            <Button x:Name="BtnReleases" Grid.Column="4" Content="GitHub Releases" MinWidth="135"/>
+        </Grid>
+
+        <!-- Row 5: Output log -->
+        <Border Grid.Row="5" Background="#101218" BorderBrush="#2D3342" BorderThickness="1" CornerRadius="8" Padding="4">
+            <TextBox x:Name="TxtLog"
+                     IsReadOnly="True"
+                     TextWrapping="Wrap"
+                     AcceptsReturn="True"
+                     VerticalScrollBarVisibility="Auto"
+                     Background="Transparent"
+                     Foreground="#D5DCE8"
+                     BorderThickness="0"
+                     FontFamily="Consolas"
+                     FontSize="12"
+                     Padding="8"/>
+        </Border>
+    </Grid>
+</Window>
+"@
+
+$reader = New-Object System.Xml.XmlNodeReader $xaml
+$window = [Windows.Markup.XamlReader]::Load($reader)
+
+$txtTarget = $window.FindName("TxtTarget")
+$btnBrowse = $window.FindName("BtnBrowse")
+$lblTargetStatus = $window.FindName("LblTargetStatus")
+$addonsHost = $window.FindName("AddonsHost")
+$chkPip = $window.FindName("ChkPip")
+$chkDownloadBin = $window.FindName("ChkDownloadBin")
+$chkSmoke = $window.FindName("ChkSmoke")
+$btnInstall = $window.FindName("BtnInstall")
+$btnVerify = $window.FindName("BtnVerify")
+$btnUninstall = $window.FindName("BtnUninstall")
+$btnReleases = $window.FindName("BtnReleases")
+$txtLog = $window.FindName("TxtLog")
+
+# Populate addon cards dynamically from addons.json
 $addonCheckboxes = @{}
-$addonStatusLabels = @{}
-$addonCards = New-Object System.Collections.Generic.List[object]
+$addonStatusBadges = @{}
+
+$brushReadyBg = New-Brush "#232938"
+$brushReadyBorder = New-Brush "#33415C"
+$brushPlannedBg = New-Brush "#191C24"
+$brushPlannedBorder = New-Brush "#262B38"
+$brushTextPrimary = New-Brush "#EEF2FA"
+$brushTextMuted = New-Brush "#8E99B0"
+$brushTextDim = New-Brush "#6B7387"
+$brushBadgeOk = New-Brush "#4ADE80"
+$brushBadgeWarn = New-Brush "#FBBF24"
+$brushBadgeNeutral = New-Brush "#94A3B8"
 
 foreach ($addon in @($PackManifest.addons)) {
     $id = [string]$addon.id
     $isReady = ([string]$addon.status -eq "ready")
 
-    $card = New-Object System.Windows.Forms.TableLayoutPanel
-    $card.ColumnCount = 2
-    $card.RowCount = 2
-    $card.AutoSize = $true
-    $card.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
-    $card.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 8)
-    $card.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
-    $card.BackColor = if ($isReady) { [System.Drawing.Color]::FromArgb(245, 249, 255) } else { [System.Drawing.Color]::FromArgb(248, 248, 248) }
-    $card.CellBorderStyle = [System.Windows.Forms.TableLayoutPanelCellBorderStyle]::None
-    [void]$card.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$card.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
-    [void]$card.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
-    [void]$card.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    $card = New-Object System.Windows.Controls.Border
+    $card.Background = if ($isReady) { $brushReadyBg } else { $brushPlannedBg }
+    $card.BorderBrush = if ($isReady) { $brushReadyBorder } else { $brushPlannedBorder }
+    $card.BorderThickness = New-Object System.Windows.Thickness(1)
+    $card.CornerRadius = New-Object System.Windows.CornerRadius(6)
+    $card.Padding = New-Object System.Windows.Thickness(12, 10, 12, 10)
+    $card.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
 
-    $chk = New-Object System.Windows.Forms.CheckBox
-    $chk.AutoSize = $true
-    $chk.Font = if ($isReady) { $fontBold } else { $fontRegular }
-    $chk.Enabled = $isReady
-    $chk.Checked = $isReady -and ([bool]$addon.enabled_by_default)
+    $grid = New-Object System.Windows.Controls.Grid
+    $col0 = New-Object System.Windows.Controls.ColumnDefinition
+    $col0.Width = New-Object System.Windows.GridLength(1, [System.Windows.GridUnitType]::Star)
+    $col1 = New-Object System.Windows.Controls.ColumnDefinition
+    $col1.Width = [System.Windows.GridLength]::Auto
+    [void]$grid.ColumnDefinitions.Add($col0)
+    [void]$grid.ColumnDefinitions.Add($col1)
+
+    $row0 = New-Object System.Windows.Controls.RowDefinition
+    $row0.Height = [System.Windows.GridLength]::Auto
+    $row1 = New-Object System.Windows.Controls.RowDefinition
+    $row1.Height = [System.Windows.GridLength]::Auto
+    [void]$grid.RowDefinitions.Add($row0)
+    [void]$grid.RowDefinitions.Add($row1)
+
+    $chk = New-Object System.Windows.Controls.CheckBox
+    $chk.IsEnabled = $isReady
+    $chk.IsChecked = ($isReady -and ([bool]$addon.enabled_by_default))
+    $chk.Foreground = if ($isReady) { $brushTextPrimary } else { $brushTextDim }
+    $chk.FontWeight = if ($isReady) { [System.Windows.FontWeights]::SemiBold } else { [System.Windows.FontWeights]::Normal }
     $stageTag = if ($isReady) { "Этап $($addon.stage)" } else { "Скоро — Этап $($addon.stage)" }
-    $chk.Text = "[$stageTag] $($addon.title)"
+    $chkText = New-Object System.Windows.Controls.TextBlock
+    $chkText.Text = "[$stageTag] $($addon.title)"
+    $chkText.TextWrapping = [System.Windows.TextWrapping]::Wrap
+    $chk.Content = $chkText
     $chk.Tag = $id
-    $chk.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 2)
-    $card.Controls.Add($chk, 0, 0)
+    [System.Windows.Controls.Grid]::SetRow($chk, 0)
+    [System.Windows.Controls.Grid]::SetColumn($chk, 0)
+    [void]$grid.Children.Add($chk)
     $addonCheckboxes[$id] = $chk
 
-    $lblSt = New-Object System.Windows.Forms.Label
-    $lblSt.AutoSize = $true
-    $lblSt.Anchor = [System.Windows.Forms.AnchorStyles]::Right
-    $lblSt.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
-    $lblSt.Text = if ($isReady) { "" } else { "В планах" }
-    $lblSt.ForeColor = [System.Drawing.Color]::Gray
-    $lblSt.Margin = New-Object System.Windows.Forms.Padding(6, 2, 0, 2)
-    $card.Controls.Add($lblSt, 1, 0)
-    $addonStatusLabels[$id] = $lblSt
+    $badge = New-Object System.Windows.Controls.TextBlock
+    $badge.Text = if ($isReady) { "" } else { "В планах" }
+    $badge.Foreground = $brushTextDim
+    $badge.FontSize = 12
+    $badge.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $badge.Margin = New-Object System.Windows.Thickness(12, 0, 0, 0)
+    [System.Windows.Controls.Grid]::SetRow($badge, 0)
+    [System.Windows.Controls.Grid]::SetColumn($badge, 1)
+    [void]$grid.Children.Add($badge)
+    $addonStatusBadges[$id] = $badge
 
     $descText = if ($addon.PSObject.Properties["description"]) { [string]$addon.description } else { "" }
-    $lblDesc = $null
     if (-not [string]::IsNullOrWhiteSpace($descText)) {
-        $lblDesc = New-Object System.Windows.Forms.Label
-        $lblDesc.AutoSize = $true
-        $lblDesc.Font = $fontSmall
-        $lblDesc.ForeColor = [System.Drawing.Color]::DimGray
-        $lblDesc.Text = $descText
-        $lblDesc.Padding = New-Object System.Windows.Forms.Padding(22, 2, 4, 2)
-        $lblDesc.Margin = New-Object System.Windows.Forms.Padding(0)
-        $card.Controls.Add($lblDesc, 0, 1)
-        $card.SetColumnSpan($lblDesc, 2)
+        $desc = New-Object System.Windows.Controls.TextBlock
+        $desc.Text = $descText
+        $desc.Foreground = if ($isReady) { $brushTextMuted } else { $brushTextDim }
+        $desc.FontSize = 12
+        $desc.TextWrapping = [System.Windows.TextWrapping]::Wrap
+        $desc.Margin = New-Object System.Windows.Thickness(22, 5, 0, 0)
+        [System.Windows.Controls.Grid]::SetRow($desc, 1)
+        [System.Windows.Controls.Grid]::SetColumn($desc, 0)
+        [System.Windows.Controls.Grid]::SetColumnSpan($desc, 2)
+        [void]$grid.Children.Add($desc)
     }
 
-    $pnlAddons.Controls.Add($card)
-    $addonCards.Add(@{ card = $card; chk = $chk; desc = $lblDesc })
+    $card.Child = $grid
+    [void]$addonsHost.Children.Add($card)
 }
-
-function Update-AddonCardWidths {
-    $scrollMargin = [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth + 14
-    $targetWidth = [Math]::Max(360, $pnlAddons.ClientSize.Width - $scrollMargin)
-    $pnlAddons.SuspendLayout()
-    foreach ($entry in $addonCards) {
-        $entry.card.MinimumSize = New-Object System.Drawing.Size($targetWidth, 0)
-        $entry.card.MaximumSize = New-Object System.Drawing.Size($targetWidth, 0)
-        if ($null -ne $entry.desc) {
-            $entry.desc.MaximumSize = New-Object System.Drawing.Size(([Math]::Max(240, $targetWidth - 20)), 0)
-        }
-    }
-    $pnlAddons.ResumeLayout($true)
-}
-
-$pnlAddons.Add_SizeChanged({ Update-AddonCardWidths })
-$pnlAddons.Add_MouseEnter({
-    if (-not $txtTarget.Focused) {
-        [void]$pnlAddons.Focus()
-    }
-})
-
-$rootLayout.Controls.Add($grpAddons, 0, 2)
-
-# Row 3: Options
-$grpOptions = New-Object System.Windows.Forms.GroupBox
-$grpOptions.Text = "3. Дополнительные действия"
-$grpOptions.Dock = [System.Windows.Forms.DockStyle]::Fill
-$grpOptions.AutoSize = $true
-$grpOptions.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 8)
-$grpOptions.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
-
-$optFlow = New-Object System.Windows.Forms.FlowLayoutPanel
-$optFlow.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
-$optFlow.WrapContents = $false
-$optFlow.AutoSize = $true
-$optFlow.Dock = [System.Windows.Forms.DockStyle]::Fill
-
-$chkPip = New-Object System.Windows.Forms.CheckBox
-$chkPip.Text = "Установить Python-зависимости во встроенный Python (например, Kandinsky ImageSR)"
-$chkPip.AutoSize = $true
-$chkPip.Checked = $false
-$chkPip.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 4)
-$optFlow.Controls.Add($chkPip)
-
-$optRow2 = New-Object System.Windows.Forms.FlowLayoutPanel
-$optRow2.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
-$optRow2.WrapContents = $true
-$optRow2.AutoSize = $true
-$optRow2.Margin = New-Object System.Windows.Forms.Padding(0)
-
-$chkDownloadBin = New-Object System.Windows.Forms.CheckBox
-$chkDownloadBin.Text = "Докачать бинарники (DLL) из GitHub Releases, если их нет локально"
-$chkDownloadBin.AutoSize = $true
-$chkDownloadBin.Checked = $true
-$chkDownloadBin.Margin = New-Object System.Windows.Forms.Padding(0, 2, 18, 2)
-$optRow2.Controls.Add($chkDownloadBin)
-
-$chkSmoke = New-Object System.Windows.Forms.CheckBox
-$chkSmoke.Text = "Проверить импорт после установки"
-$chkSmoke.AutoSize = $true
-$chkSmoke.Checked = $true
-$chkSmoke.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 2)
-$optRow2.Controls.Add($chkSmoke)
-
-$optFlow.Controls.Add($optRow2)
-$grpOptions.Controls.Add($optFlow)
-$rootLayout.Controls.Add($grpOptions, 0, 3)
-
-# Row 4: Action buttons
-$btnGrid = New-Object System.Windows.Forms.TableLayoutPanel
-$btnGrid.Dock = [System.Windows.Forms.DockStyle]::Fill
-$btnGrid.AutoSize = $true
-$btnGrid.ColumnCount = 5
-$btnGrid.RowCount = 1
-$btnGrid.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
-[void]$btnGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$btnGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$btnGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
-[void]$btnGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$btnGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
-
-$btnInstall = New-Object System.Windows.Forms.Button
-$btnInstall.Text = "Установить / Обновить"
-$btnInstall.Font = $fontBold
-$btnInstall.AutoSize = $true
-$btnInstall.MinimumSize = New-Object System.Drawing.Size(185, 34)
-$btnInstall.Padding = New-Object System.Windows.Forms.Padding(8, 0, 8, 0)
-$btnInstall.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
-$btnGrid.Controls.Add($btnInstall, 0, 0)
-
-$btnVerify = New-Object System.Windows.Forms.Button
-$btnVerify.Text = "Проверить установку"
-$btnVerify.AutoSize = $true
-$btnVerify.MinimumSize = New-Object System.Drawing.Size(160, 34)
-$btnVerify.Padding = New-Object System.Windows.Forms.Padding(6, 0, 6, 0)
-$btnVerify.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
-$btnGrid.Controls.Add($btnVerify, 1, 0)
-
-$btnUninstall = New-Object System.Windows.Forms.Button
-$btnUninstall.Text = "Удалить все аддоны"
-$btnUninstall.AutoSize = $true
-$btnUninstall.MinimumSize = New-Object System.Drawing.Size(155, 34)
-$btnUninstall.Padding = New-Object System.Windows.Forms.Padding(6, 0, 6, 0)
-$btnUninstall.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
-$btnGrid.Controls.Add($btnUninstall, 2, 0)
-
-$btnReleases = New-Object System.Windows.Forms.Button
-$btnReleases.Text = "GitHub Releases"
-$btnReleases.AutoSize = $true
-$btnReleases.MinimumSize = New-Object System.Drawing.Size(135, 34)
-$btnReleases.Padding = New-Object System.Windows.Forms.Padding(6, 0, 6, 0)
-$btnReleases.Margin = New-Object System.Windows.Forms.Padding(0)
-$btnGrid.Controls.Add($btnReleases, 4, 0)
-
-$rootLayout.Controls.Add($btnGrid, 0, 4)
-
-# Row 5: Log box
-$txtLog = New-Object System.Windows.Forms.TextBox
-$txtLog.Multiline = $true
-$txtLog.ReadOnly = $true
-$txtLog.ScrollBars = "Vertical"
-$txtLog.Font = $fontMono
-$txtLog.BackColor = [System.Drawing.Color]::FromArgb(24, 24, 28)
-$txtLog.ForeColor = [System.Drawing.Color]::FromArgb(230, 230, 235)
-$txtLog.Dock = [System.Windows.Forms.DockStyle]::Fill
-$txtLog.Margin = New-Object System.Windows.Forms.Padding(0)
-$rootLayout.Controls.Add($txtLog, 0, 5)
 
 # ------------------------------------------------------------------ Logic
 
@@ -442,34 +430,32 @@ $script:IsBusy = $false
 
 function Append-Log {
     param([string]$Line)
-    if ($txtLog.InvokeRequired) {
-        $null = $txtLog.BeginInvoke([Action[string]]{ param($s) Append-Log $s }, $Line)
-        return
-    }
-    $txtLog.AppendText("$Line`r`n")
-    $txtLog.SelectionStart = $txtLog.TextLength
-    $txtLog.ScrollToCaret()
+    $null = $window.Dispatcher.BeginInvoke([Action[string]]{
+        param($s)
+        $txtLog.AppendText("$s`r`n")
+        $txtLog.ScrollToEnd()
+    }, $Line)
 }
 
 function Set-BusyState {
     param([bool]$Busy)
     $script:IsBusy = $Busy
-    $btnBrowse.Enabled = -not $Busy
-    $txtTarget.Enabled = -not $Busy
-    $valid = Test-ChaiNNerFolder $txtTarget.Text
-    $btnInstall.Enabled = (-not $Busy) -and $valid
-    $btnVerify.Enabled = (-not $Busy) -and $valid
-    $btnUninstall.Enabled = (-not $Busy) -and $valid
+    $btnBrowse.IsEnabled = -not $Busy
+    $txtTarget.IsEnabled = -not $Busy
+    $valid = Test-ChaiNNerFolder $txtTarget.Text.Trim()
+    $btnInstall.IsEnabled = (-not $Busy) -and $valid
+    $btnVerify.IsEnabled = (-not $Busy) -and $valid
+    $btnUninstall.IsEnabled = (-not $Busy) -and $valid
 }
 
 function Refresh-TargetStatus {
     $folder = $txtTarget.Text.Trim()
     if (-not (Test-ChaiNNerFolder $folder)) {
         $lblTargetStatus.Text = "Укажите папку с распакованным chaiNNer-C (должна содержать resources\src\packages\chaiNNer_pytorch)."
-        $lblTargetStatus.ForeColor = [System.Drawing.Color]::DarkOrange
+        $lblTargetStatus.Foreground = $brushBadgeWarn
         foreach ($addon in @($PackManifest.addons)) {
             if ([string]$addon.status -eq "ready") {
-                $addonStatusLabels[[string]$addon.id].Text = ""
+                $addonStatusBadges[[string]$addon.id].Text = ""
             }
         }
         Set-BusyState -Busy $script:IsBusy
@@ -479,7 +465,7 @@ function Refresh-TargetStatus {
     $status = Get-TargetStatus -FolderPath $folder
     if ($null -eq $status) {
         $lblTargetStatus.Text = "Папка chaiNNer-C найдена, но статус прочитать не удалось."
-        $lblTargetStatus.ForeColor = [System.Drawing.Color]::DarkOrange
+        $lblTargetStatus.Foreground = $brushBadgeWarn
         Set-BusyState -Busy $script:IsBusy
         return
     }
@@ -487,22 +473,21 @@ function Refresh-TargetStatus {
     Save-LastTarget -Folder $folder
     $pyText = if ($status.embedded_python) { "встроенный Python найден" } else { "встроенный Python не найден" }
     $lblTargetStatus.Text = "OK: найден chaiNNer-C ($($status.layout_kind), $pyText)"
-    $lblTargetStatus.ForeColor = [System.Drawing.Color]::DarkGreen
+    $lblTargetStatus.Foreground = $brushBadgeOk
 
     foreach ($item in @($status.addons)) {
         $id = [string]$item.id
-        if (-not $addonStatusLabels.ContainsKey($id)) { continue }
+        if (-not $addonStatusBadges.ContainsKey($id)) { continue }
         if ([string]$item.status -ne "ready") { continue }
         if ($item.installed) {
             $binTag = if ($item.has_binary -eq $true) { " + DLL" } elseif ($item.has_binary -eq $false) { " (без DLL)" } else { "" }
-            $addonStatusLabels[$id].Text = "Установлен$binTag"
-            $addonStatusLabels[$id].ForeColor = [System.Drawing.Color]::DarkGreen
+            $addonStatusBadges[$id].Text = "Установлен$binTag"
+            $addonStatusBadges[$id].Foreground = $brushBadgeOk
         } else {
-            $addonStatusLabels[$id].Text = "Не установлен"
-            $addonStatusLabels[$id].ForeColor = [System.Drawing.Color]::DimGray
+            $addonStatusBadges[$id].Text = "Не установлен"
+            $addonStatusBadges[$id].Foreground = $brushBadgeNeutral
         }
     }
-    Update-AddonCardWidths
     Set-BusyState -Busy $script:IsBusy
 }
 
@@ -544,7 +529,7 @@ function Invoke-InstallerAsync {
 
     $onExit = {
         $exitCode = $Sender.ExitCode
-        $form.BeginInvoke([Action[int]]{
+        $null = $window.Dispatcher.BeginInvoke([Action[int]]{
             param($code)
             if ($code -eq 0) {
                 Append-Log "[ГОТОВО] Операция успешно завершена."
@@ -553,7 +538,7 @@ function Invoke-InstallerAsync {
             }
             Set-BusyState -Busy $false
             Refresh-TargetStatus
-        }, $exitCode) | Out-Null
+        }, $exitCode)
         $Sender.Dispose()
     }
     Register-ObjectEvent -InputObject $proc -EventName Exited -Action $onExit | Out-Null
@@ -563,7 +548,7 @@ function Invoke-InstallerAsync {
     $proc.BeginErrorReadLine()
 }
 
-# Event wiring
+# Events
 $btnBrowse.Add_Click({
     $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
     $dialog.Description = "Выберите папку с распакованным chaiNNer-C (Rift73)"
@@ -576,30 +561,29 @@ $btnBrowse.Add_Click({
     }
 })
 
-$txtTarget.Add_Leave({ Refresh-TargetStatus })
-$form.Add_Shown({ Update-AddonCardWidths })
+$txtTarget.Add_LostFocus({ Refresh-TargetStatus })
 
 $btnInstall.Add_Click({
     $folder = $txtTarget.Text.Trim()
     $selectedIds = @()
     foreach ($entry in $addonCheckboxes.GetEnumerator()) {
-        if ($entry.Value.Enabled -and $entry.Value.Checked) {
+        if ($entry.Value.IsEnabled -and ($entry.Value.IsChecked -eq $true)) {
             $selectedIds += [string]$entry.Key
         }
     }
     if ($selectedIds.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show(
+        [System.Windows.MessageBox]::Show(
             "Выберите хотя бы один готовый аддон.",
             "chaiNNer-C Addons",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Information
+            [System.Windows.MessageBoxButton]::OK,
+            [System.Windows.MessageBoxImage]::Information
         ) | Out-Null
         return
     }
     $argsList = @("-Target", "`"$folder`"", "-Addons", ($selectedIds -join ","))
-    if ($chkPip.Checked) { $argsList += "-InstallPip" }
-    if ($chkDownloadBin.Checked) { $argsList += "-DownloadBinaries" }
-    if ($chkSmoke.Checked) { $argsList += "-SmokeTest" }
+    if ($chkPip.IsChecked -eq $true) { $argsList += "-InstallPip" }
+    if ($chkDownloadBin.IsChecked -eq $true) { $argsList += "-DownloadBinaries" }
+    if ($chkSmoke.IsChecked -eq $true) { $argsList += "-SmokeTest" }
     Invoke-InstallerAsync -Arguments $argsList -ActionLabel "Установка аддонов ($($selectedIds -join ', '))"
 })
 
@@ -610,13 +594,13 @@ $btnVerify.Add_Click({
 
 $btnUninstall.Add_Click({
     $folder = $txtTarget.Text.Trim()
-    $confirm = [System.Windows.Forms.MessageBox]::Show(
+    $confirm = [System.Windows.MessageBox]::Show(
         "Удалить все установленные аддоны из:`n$folder`n`nФайлы самого chaiNNer-C затронуты не будут.",
         "Удаление аддонов",
-        [System.Windows.Forms.MessageBoxButtons]::YesNo,
-        [System.Windows.Forms.MessageBoxIcon]::Question
+        [System.Windows.MessageBoxButton]::YesNo,
+        [System.Windows.MessageBoxImage]::Question
     )
-    if ($confirm -eq [System.Windows.Forms.DialogResult]::Yes) {
+    if ($confirm -eq [System.Windows.MessageBoxResult]::Yes) {
         Invoke-InstallerAsync -Arguments @("-Target", "`"$folder`"", "-Uninstall") -ActionLabel "Удаление всех аддонов"
     }
 })
@@ -632,15 +616,12 @@ $initialTarget = Find-DefaultChaiNNerTarget
 if (-not [string]::IsNullOrWhiteSpace($initialTarget)) {
     $txtTarget.Text = $initialTarget
 }
-Update-AddonCardWidths
 Refresh-TargetStatus
-Append-Log "Менеджер готов. Выберите папку chaiNNer-C и нажмите «Установить / Обновить»."
+$txtLog.AppendText("Менеджер готов. Выберите папку chaiNNer-C и нажмите «Установить / Обновить».`r`n")
 
 if ($CheckOnly) {
     Write-Output "MANAGER_GUI_OK ready_addons=$($addonCheckboxes.Count) detected_target=$initialTarget"
-    $form.Dispose()
     exit 0
 }
 
-[void]$form.ShowDialog()
-$form.Dispose()
+[void]$window.ShowDialog()
