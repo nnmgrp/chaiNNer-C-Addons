@@ -34,6 +34,8 @@ param(
 
     [string]$LogFile,
 
+    [switch]$SkipSelfLog,
+
     [switch]$Uninstall,
 
     [switch]$DryRun
@@ -64,7 +66,7 @@ if ([string]::IsNullOrWhiteSpace($LogFile)) {
 function Write-LogLine {
     param([string]$Message)
     Write-Host $Message
-    if (-not $CheckStatus -and -not [string]::IsNullOrWhiteSpace($LogFile)) {
+    if (-not $CheckStatus -and -not $SkipSelfLog -and -not [string]::IsNullOrWhiteSpace($LogFile)) {
         try {
             $dir = Split-Path -Parent $LogFile
             if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
@@ -75,6 +77,38 @@ function Write-LogLine {
             [System.IO.File]::AppendAllText($LogFile, "[$stamp] $Message`r`n", $utf8NoBom)
         } catch {
         }
+    }
+}
+
+function Invoke-NativeQuietStderr {
+    <#
+    .SYNOPSIS
+        Runs a native executable without PowerShell 5.1 throwing NativeCommandError
+        on harmless stderr warnings when $ErrorActionPreference = "Stop".
+    #>
+    param(
+        [string]$Exe,
+        [string[]]$Arguments
+    )
+    $prevPref = $ErrorActionPreference
+    $lines = New-Object System.Collections.Generic.List[string]
+    $exitCode = 0
+    try {
+        $ErrorActionPreference = "Continue"
+        & $Exe @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                $lines.Add($_.Exception.Message)
+            } else {
+                $lines.Add([string]$_)
+            }
+        }
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    return @{
+        ExitCode = $exitCode
+        Lines    = @($lines)
     }
 }
 
@@ -362,8 +396,14 @@ function Test-PythonModuleInstalled {
     if ([string]::IsNullOrWhiteSpace($PyExe)) {
         return $false
     }
-    & $PyExe -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('$ModuleName') else 1)" 2>$null
-    return ($LASTEXITCODE -eq 0)
+    $prevPref = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $PyExe -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('$ModuleName') else 1)" 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
 }
 
 function Install-OptionalPipPackages {
@@ -390,13 +430,16 @@ function Install-OptionalPipPackages {
             continue
         }
         if ($DryRun) {
-            Write-LogLine "[DRY-RUN] $PyExe -m pip install `"$spec`""
+            Write-LogLine "[DRY-RUN] $PyExe -m pip install --no-warn-script-location `"$spec`""
             continue
         }
         Write-LogLine "[PIP] Installing $($dep.label)..."
-        & $PyExe -m pip install $spec 2>&1 | ForEach-Object { Write-LogLine "  $_" }
-        if ($LASTEXITCODE -ne 0) {
-            Write-LogLine "[WARN] pip install failed for '$($dep.label)' (exit $LASTEXITCODE). You can retry later."
+        $res = Invoke-NativeQuietStderr -Exe $PyExe -Arguments @("-m", "pip", "install", "--no-warn-script-location", $spec)
+        foreach ($line in $res.Lines) {
+            Write-LogLine "  $line"
+        }
+        if ($res.ExitCode -ne 0) {
+            Write-LogLine "[WARN] pip install failed for '$($dep.label)' (exit $($res.ExitCode)). You can retry later."
         } else {
             Write-LogLine "[PIP] Installed: $($dep.label)"
         }
@@ -513,12 +556,12 @@ print('SMOKE OK:', expected)
                 $env:PYTHONPATH = "$SrcDir;$prevPythonPath"
             }
             Write-LogLine "[SMOKE] Testing addon '$($addon.id)' with $PyExe..."
-            $output = & $PyExe -c $pyCode 2>&1
-            foreach ($line in $output) {
+            $res = Invoke-NativeQuietStderr -Exe $PyExe -Arguments @("-c", $pyCode)
+            foreach ($line in $res.Lines) {
                 Write-LogLine "  $line"
             }
-            if ($LASTEXITCODE -ne 0) {
-                Write-LogLine "[FAIL] Smoke-test failed for '$($addon.id)' (exit $LASTEXITCODE)."
+            if ($res.ExitCode -ne 0) {
+                Write-LogLine "[FAIL] Smoke-test failed for '$($addon.id)' (exit $($res.ExitCode))."
                 $allOk = $false
             }
         } finally {

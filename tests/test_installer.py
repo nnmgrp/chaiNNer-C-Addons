@@ -234,3 +234,30 @@ def test_uninstall_refuses_to_delete_upstream_files(tmp_path: Path) -> None:
     assert res.returncode != 0
     assert sentinel.is_file()
     assert sentinel.read_text(encoding="utf-8") == before
+
+
+def test_smoke_test_tolerates_python_stderr_warnings(tmp_path: Path) -> None:
+    portable = tmp_path / "chaiNNer-C-stderr"
+    src = _make_fake_portable(portable)
+    # Emulates pip / python printing harmless warnings to stderr while exiting 0.
+    wrapper_bat = tmp_path / "py_warn.cmd"
+    wrapper_bat.write_text(
+        "@echo off\r\n"
+        "echo WARNING: simulated native stderr warning 1>&2\r\n"
+        "echo SMOKE_CHILD_OK\r\n"
+        "exit /b 0\r\n",
+        encoding="utf-8",
+    )
+
+    res = _run_installer(
+        "-Target",
+        str(portable),
+        "-PythonExe",
+        str(wrapper_bat),
+        "-SmokeTest",
+        "-SkipSelfLog",
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "simulated native stderr warning" in (res.stdout + res.stderr)
+    assert "SMOKE_CHILD_OK" in res.stdout
+    assert (src / "_chainner_addons" / "installed_manifest.json").is_file()

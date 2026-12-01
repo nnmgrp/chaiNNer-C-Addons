@@ -691,7 +691,7 @@ function Invoke-InstallerAsync {
         "-NoProfile",
         "-ExecutionPolicy", "Bypass",
         "-File", "`"$InstallerScript`"",
-        "-LogFile", "`"$ManagerLogFile`""
+        "-SkipSelfLog"
     ) + $Arguments
 
     try {
