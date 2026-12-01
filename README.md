@@ -1,2 +1,81 @@
 # chaiNNer-C-Addons
-chaiNNer-C-Addons
+
+Модульный drop-in пакет аддонов для портативной сборки [Rift73/chaiNNer-C](https://github.com/Rift73/chaiNNer-C) (`v0.3.14+`).
+
+**Главный принцип:** ни один апстримный файл `Rift73` (и бинарник `chainner_ext.pyd`) не редактируется и не перезаписывается. Пакет ставится аддитивно в `resources/src/_chainner_addons/` + тонкие загрузчики в `resources/src/packages/.../`, которые штатно подхватываются `api.registry.node_modules()`. При обновлении портативки `Rift73` достаточно заново запустить `install.bat`.
+
+---
+
+## Этапы (Roadmap)
+
+| Этап | Модуль (`addons.json`) | Статус | Что даёт |
+| --- | --- | --- | --- |
+| **1** | `sdcpp` | **Готово** | Ноды `SD.cpp (C API v2) / PyTorch Kandinsky + LoRA + Qwen-Image-2.1` |
+| 2 | `spandrel_custom_arches` | Планируется | Регистрация `LAWFFT`, `GateRv2`, `ConverseDnCNN`, `UNet`, `SRResNet`, `SwinUNet` через `spandrel.MAIN_REGISTRY` |
+| 3 | `trt_fft_engine` | Планируется | Нода `Build FFT Engine` + `trt_dft_plugins.dll` + runtime-хук на `drft.load_plugins()` |
+| 4 | `save_video_nvenc` | Планируется | Отдельная pure-Python нода `Save Video (NVENC)` через `ffmpeg` без правки `chainner_ext.pyd` |
+| 5 | `rfmsr` | Планируется | Нода `RFMSR 1.4B` |
+
+---
+
+## Этап 1: `sdcpp` (SD.cpp C API v2 + PyTorch Kandinsky + LoRA + Qwen-Image-2.1)
+
+### Ноды (категория `SD.cpp` внутри `chaiNNer_pytorch`)
+
+1. **`Load Generative Model (SD.cpp / PyTorch)`** (`chainner:sdcpp:load_model`)
+   - **Режим по умолчанию — `Model Directory (GGUF / Bundle)`** (как у Kandinsky):
+     - Папка с `model_index.json` → Diffusers/Kandinsky-бандл (маршрутизация на `PyTorch`).
+     - Папка с `.gguf` / `.safetensors` / `.ckpt` → автоматический поиск основной модели (`general.architecture` из заголовка GGUF без загрузки весов) и вспомогательных компонентов в папке: `VAE`, `CLIP-L`, `T5 / LLM`, `MMProj / Vision Encoder`. Файлы с `lora` в имени/папке `loras/` пропускаются при поиске базы, чтобы подключать их через `Apply LoRA`.
+     - Любой компонент можно явно переопределить опциональными входами.
+   - Также доступен режим `Single File`.
+   - **Выходы:** `Model` (`DiffusionModel`), `Directory`, `Name`, `Architecture`.
+2. **`Apply LoRA (SD.cpp)`** (`chainner:sdcpp:apply_lora`)
+   - Иммутабельный стек LoRA-адаптеров (`Load Model -> Apply LoRA -> Apply LoRA -> Process Image`).
+   - Поддерживает SR-адаптеры, включая `sr_lora.safetensors` для `Qwen-Image-2.1-SR`.
+   - **Выходы:** `Model`, `Directory`, `Name` (прокидываются дальше по цепи).
+3. **`Process Image (SD.cpp / PyTorch)`** (`chainner:sdcpp:process_image`)
+   - Переключатель `Backend`: `Auto` / `SD.cpp (C API v2)` / `PyTorch`. Если `stable-diffusion.dll` (C API v2) отсутствует или обнаружена старая v1-DLL, пункт `SD.cpp` скрывается.
+   - `Image Input Mode (SD.cpp)`: `Auto` (для `qwen_image` / `qwen_image_2_1` подаёт исходник через `ref_images` + `sd_opt_set_tensors`, для остальных — через `init_image`), `Init Image (img2img)`, `Ref Image (Qwen-Image / Edit / SR)`.
+   - `Prompt` и `Negative Prompt` допускают пустую строку (отдельная нода промптов не требуется).
+   - Тайлинг с перекрытием и окном Ханна (`Tile Size = 0` — кадр целиком), отмена и прогресс.
+
+### Как разложить папку для `Qwen-Image-2.1` / `Qwen-Image-2.1-SR`
+
+Положите в одну папку (например, `D:\Models\Qwen-Image-2.1\`):
+- `qwen-image-2.1-Q4_K_M.gguf` (или `.safetensors` DiT)
+- `qwen_image_vae.safetensors` (VAE)
+- `Qwen3-VL-8B-Instruct-Q4_K_M.gguf` (LLM text encoder → попадёт в `llm_path`)
+- `mmproj-Qwen3-VL-8B-F16.gguf` (Vision projector → попадёт в `llm_vision_path`)
+
+Затем выберите эту папку в `Load Generative Model`, подключите `Apply LoRA` с `sr_lora.safetensors` (из [DiffSynth-Studio/Qwen-Image-2.1-SR](https://modelscope.ai/models/DiffSynth-Studio/Qwen-Image-2.1-SR)) и передайте в `Process Image`.
+
+> Примечание: `Template-DetailScale` из `DiffSynth-Studio` — отдельный PyTorch-механизм `TemplatePipeline` и не поддерживается в `stable-diffusion.cpp`. В `SD.cpp` работает связка базовой `Qwen-Image-2.1` + `mmproj` + `ref_images` + `sr_lora.safetensors`.
+
+---
+
+## Установка на портативку Rift73 (`v0.3.14+`)
+
+1. *(Опционально для SD.cpp)* Положите `stable-diffusion.dll` (сборку **C API v2** с `sd_ctx_create`, `sd_opt_set_loras`, `sd_opt_set_tensors`) и её `ggml*.dll` в `addons\sdcpp\bin\` **или** задайте переменную окружения `CHAINNER_SDCPP_DIR`.
+2. Запустите установку:
+   ```powershell
+   .\install.ps1 -Target "C:\path\to\chaiNNer-C-v0.3.14-win-x64"
+   ```
+   Или перетащите / введите путь в `install.bat`.
+   - Для предпросмотра без изменений: `.\install.ps1 -Target "..." -DryRun`
+   - Для dev-режима (симлинк-junction вместо копирования): `.\install.ps1 -Target "..." -Mode junction`
+3. Для полного удаления без следов:
+   ```powershell
+   .\install.ps1 -Target "C:\path\to\chaiNNer-C-v0.3.14-win-x64" -Uninstall
+   ```
+   (или `uninstall.bat`).
+
+---
+
+## Тесты
+
+Тесты запускаются встроенным Python из `chaiNNer-C` (при указании `PYTHONPATH` на `backend/src` или `resources/src` chaiNNer-C):
+
+```powershell
+$env:PYTHONPATH = "F:\Downloads\chaiNNer-C-Addons\addons\sdcpp;F:\Downloads\chaiNNer-C-v0.3.4-win-x64\resources\src"
+& "F:\Downloads\chaiNNer-C-v0.3.4-win-x64\python\python\python.exe" -m pytest tests -v
+```

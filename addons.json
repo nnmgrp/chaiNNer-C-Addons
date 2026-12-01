@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "pack_name": "chaiNNer-C-Addons",
+  "target_min_version": "0.3.14",
+  "addons_namespace": "_chainner_addons",
+  "addons": [
+    {
+      "id": "sdcpp",
+      "stage": 1,
+      "status": "ready",
+      "enabled_by_default": true,
+      "title": "SD.cpp (C API v2) / PyTorch Kandinsky + LoRA + Qwen-Image-2.1",
+      "source_dir": "addons/sdcpp/_sdcpp_addon",
+      "target_subpackage": "sdcpp",
+      "bin_dir": "addons/sdcpp/bin",
+      "entrypoints": [
+        {
+          "source": "addons/sdcpp/entrypoints/chaiNNer_pytorch/sdcpp_addon.py",
+          "target": "packages/chaiNNer_pytorch/sdcpp_addon.py"
+        }
+      ]
+    },
+    {
+      "id": "spandrel_custom_arches",
+      "stage": 2,
+      "status": "planned",
+      "enabled_by_default": false,
+      "title": "Custom Spandrel PyTorch Architectures (LAWFFT, GateRv2, ConverseDnCNN, UNet, SRResNet, SwinUNet)"
+    },
+    {
+      "id": "trt_fft_engine",
+      "stage": 3,
+      "status": "planned",
+      "enabled_by_default": false,
+      "title": "Build FFT Engine + trt_dft_plugins.dll (TensorRT DFT for LAWFFT / GFISRv2)"
+    },
+    {
+      "id": "save_video_nvenc",
+      "stage": 4,
+      "status": "planned",
+      "enabled_by_default": false,
+      "title": "Standalone pure-Python Save Video (NVENC)"
+    },
+    {
+      "id": "rfmsr",
+      "stage": 5,
+      "status": "planned",
+      "enabled_by_default": false,
+      "title": "RFMSR 1.4B Restoration Node"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.egg-info/
+dist/
+build/
+.DS_Store
+Thumbs.db
+
+# Keep local DLL binaries out of git by default; track only directory placeholders.
+addons/sdcpp/bin/*.dll
+addons/sdcpp/bin/*.so
+addons/sdcpp/bin/*.dylib
+!addons/sdcpp/bin/.gitkeep

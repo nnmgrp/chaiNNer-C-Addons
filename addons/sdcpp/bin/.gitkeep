@@ -1,0 +1,2 @@
+# Place stable-diffusion.dll (C API v2) and its ggml*.dll dependencies here
+# before running install.bat, or point CHAINNER_SDCPP_DIR to their folder.
