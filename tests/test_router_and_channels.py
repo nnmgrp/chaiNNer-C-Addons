@@ -308,7 +308,7 @@ def test_shared_encoders_dir_and_card_defaults_in_process_node(
     monkeypatch: pytest.MonkeyPatch,
     fake_context: object,
 ) -> None:
-    from _sdcpp_addon.core.types import SdSampler
+    from _sdcpp_addon.core.types import GenerationPreset, PromptPreset, SdSampler
     from _sdcpp_addon.nodes import process_image as process_mod
     from nodes.utils.seed import Seed
 
@@ -367,24 +367,127 @@ def test_shared_encoders_dir_and_card_defaults_in_process_node(
     monkeypatch.setattr(process_mod, "run_sdcpp", _fake_run_sdcpp)
 
     img = np.zeros((16, 16, 3), dtype=np.float32)
+    # 1. Model Card preset + Official SR prompt preset
     process_mod.process_image_node(
         fake_context,
         img,
         spec,
         BackendMode.AUTO,
         1,
-        True,  # use_card_defaults
+        GenerationPreset.MODEL_CARD,
         4,
         99,  # overridden by card_steps
         15.0,  # overridden by card_cfg
         0.9,
         SdSampler.HEUN,
+        PromptPreset.QWEN_SR_OFFICIAL,
         "",
         "",
         ImageInputMode.AUTO,
         Seed(42),
         0,
     )
-    assert len(captured) == 1
+    # 2. Fast LoRA preset (8 steps, CFG 1.0)
+    process_mod.process_image_node(
+        fake_context,
+        img,
+        spec,
+        BackendMode.AUTO,
+        1,
+        GenerationPreset.FAST_LORA,
+        4,
+        99,
+        15.0,
+        0.9,
+        SdSampler.HEUN,
+        PromptPreset.GENERAL_SR,
+        "",
+        "",
+        ImageInputMode.AUTO,
+        Seed(42),
+        0,
+    )
+    # 3. Turbo 4-step preset (4 steps, CFG 1.0)
+    process_mod.process_image_node(
+        fake_context,
+        img,
+        spec,
+        BackendMode.AUTO,
+        1,
+        GenerationPreset.TURBO_4,
+        4,
+        99,
+        15.0,
+        0.9,
+        SdSampler.HEUN,
+        PromptPreset.EMPTY,
+        "ignored",
+        "ignored",
+        ImageInputMode.AUTO,
+        Seed(42),
+        0,
+    )
+
+    assert len(captured) == 3
     assert captured[0].steps == spec.card_steps
     assert captured[0].cfg_scale == pytest.approx(spec.card_cfg)
+    assert "Restore the degraded" in captured[0].prompt
+    assert "blurry" in captured[0].negative_prompt
+
+    assert captured[1].steps == 8
+    assert captured[1].cfg_scale == pytest.approx(1.0)
+    assert "High-resolution" in captured[1].prompt
+
+    assert captured[2].steps == 4
+    assert captured[2].cfg_scale == pytest.approx(1.0)
+    assert captured[2].prompt == ""
+    assert captured[2].negative_prompt == ""
+
+
+def test_flux2_klein_routes_qwen_encoder_to_llm_path(
+    tmp_path,
+    gguf_writer: Callable[..., object],
+    fake_context: object,
+    fake_api: object,
+) -> None:
+    folder = tmp_path / "FLUX.2-klein-base-9B-GGUF"
+    folder.mkdir()
+    dit = gguf_writer(
+        folder / "flux-2-klein-base-9b-Q4_K_M.gguf",
+        architecture="flux2",
+    )
+    llm = gguf_writer(
+        folder / "Qwen3-8B-Q4_K_M.gguf",
+        architecture="qwen3",
+    )
+    vae = folder / "flux2-vae.safetensors"
+    vae.write_bytes(b"vae")
+
+    spec, _, _, _ = load_model_node(
+        ModelSourceKind.MODEL_DIR,
+        folder,
+        None,
+        False,
+        None,
+        None,
+        None,
+        None,
+        None,
+        True,
+        True,
+        False,
+        True,
+    )
+    assert spec.model_path == dit.resolve()
+    assert spec.t5_path == llm
+
+    image = np.zeros((32, 32, 3), dtype=np.float32)
+    run_sdcpp(
+        fake_context,
+        spec,
+        image,
+        GenerationParams(scale=1, steps=4, cfg_scale=1.0),
+        api=fake_api,
+    )
+    assert fake_api.ctx_options["llm_path"] == str(llm)
+    assert "t5xxl_path" not in fake_api.ctx_options

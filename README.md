@@ -56,10 +56,11 @@
    - **Выходы:** `Model`, `Directory`, `Name` (прокидываются дальше по цепи).
 3. **`Process Image (SD.cpp / PyTorch)`** (`chainner:sdcpp:process_image`)
    - Переключатель `Backend`: `Auto` / `SD.cpp (C API v2)` / `PyTorch`. Если `stable-diffusion.dll` (C API v2) отсутствует или обнаружена старая v1-DLL, пункт `SD.cpp` скрывается.
-   - Галочка **`Use Model Card Defaults`** — подставляет рекомендованные параметры генерации (`steps`, `cfg`, `sampler`, `denoise`, `creativity`) из карточки модели `LazySD-Models`.
+   - Компактный **`Preset`**: `Model Card (Auto)` / `Qwen SR (20 steps, CFG 2.0)` / `Fast LoRA / Restore (8 steps, CFG 1.0)` / `Turbo / DMD2 / Klein (4 steps, CFG 1.0)` / `Custom (Manual Controls)` (разворачивает `Steps`, `CFG Scale`, `Denoise Strength`, `Sampler`, `Creativity`).
+   - Компактный **`Prompt Preset`**: `Custom` (показывает `Prompt` / `Negative Prompt`), `Qwen-Image-2.1-SR (Official Restore)`, `General SR (Crisp Details)`, `Empty (Prompt-Free / Kandinsky)`.
    - `Image Input Mode (SD.cpp)`: `Auto` (учитывает `input_mode` из карточки модели: для `qwen_image` / `qwen_image_2_1` подаёт исходник через `ref_images` + `sd_opt_set_tensors`, для остальных — через `init_image`), `Init Image (img2img)`, `Ref Image (Qwen-Image / Edit / SR)`.
-   - `Prompt` и `Negative Prompt` допускают пустую строку (отдельная нода промптов не требуется).
-   - Тайлинг с перекрытием и окном Ханна (`Tile Size = 0` — кадр целиком), отмена и прогресс.
+   - Поддерживаются LLM-энкодеры (`llm_path`) как для `Qwen-Image-2.1`, так и для `FLUX.2 Klein 9B` (`Qwen3-8B`).
+   - Тайлинг с перекрытием и окном Ханна (`Tile Size = 0` — кадр целиком), отмена, прогресс и подробное логирование параметров запуска.
 
 ### Как разложить папку для `Qwen-Image-2.1` / `Qwen-Image-2.1-SR`
 

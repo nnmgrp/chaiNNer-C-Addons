@@ -30,6 +30,25 @@ class ImageInputMode(str, Enum):
     REF_IMAGE = "ref_images"
 
 
+class GenerationPreset(str, Enum):
+    """Collapsible generation parameter preset for Process Image."""
+
+    MODEL_CARD = "model_card"
+    QWEN_SR = "qwen_sr"
+    FAST_LORA = "fast_lora"
+    TURBO_4 = "turbo_4"
+    CUSTOM = "custom"
+
+
+class PromptPreset(str, Enum):
+    """Collapsible prompt preset for super-resolution and restoration."""
+
+    CUSTOM = "custom"
+    QWEN_SR_OFFICIAL = "qwen_sr_official"
+    GENERAL_SR = "general_sr"
+    EMPTY = "empty"
+
+
 class SdSampler(str, Enum):
     """Sampler names accepted by ``sample.method`` in stable-diffusion.cpp."""
 

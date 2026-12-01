@@ -38,7 +38,19 @@ from .types import DiffusionModelSpec, GenerationParams, ImageInputMode
 
 _FALLBACK_UNKNOWN_STATUSES = (SD_STATUS_UNKNOWN_KEY, SD_STATUS_UNSUPPORTED)
 
-_SPLIT_LLM_ARCHES = frozenset({"qwen_image", "qwen_image_2_1", "moss_image", "z_image"})
+_SPLIT_LLM_ARCHES = frozenset(
+    {
+        "qwen_image",
+        "qwen_image_2_1",
+        "moss_image",
+        "z_image",
+        "flux2",
+        "flux_2_klein_9b",
+        "flux_2_klein_4b",
+        "flux_3_image_klein",
+    }
+)
+_LLM_FILENAME_HINTS = ("qwen", "llama", "gemma", "mistral", "llm")
 _REF_IMAGE_ARCHES = frozenset({"qwen_image", "qwen_image_2_1"})
 
 
@@ -188,7 +200,11 @@ def _set_ctx_options(api: CApiV2, opt: object, model: DiffusionModelSpec) -> Non
         _set_key(api, opt, "string", "clip_l_path", str(model.clip_l_path))
     if model.t5_path is not None:
         architecture = (model.architecture or "").lower()
-        key = "llm_path" if architecture in _SPLIT_LLM_ARCHES else "t5xxl_path"
+        t5_name = model.t5_path.name.lower()
+        use_llm_key = architecture in _SPLIT_LLM_ARCHES or (
+            "t5" not in t5_name and any(hint in t5_name for hint in _LLM_FILENAME_HINTS)
+        )
+        key = "llm_path" if use_llm_key else "t5xxl_path"
         _set_key(api, opt, "string", key, str(model.t5_path))
     if model.mmproj_path is not None:
         _set_key(api, opt, "string", "llm_vision_path", str(model.mmproj_path))
