@@ -177,3 +177,60 @@ def test_winforms_manager_builds_ui_in_check_only_mode(tmp_path: Path) -> None:
     )
     assert res.returncode == 0, res.stderr + res.stdout
     assert "MANAGER_GUI_OK" in res.stdout
+
+
+def test_installer_blocks_unmanaged_entrypoint_collision(tmp_path: Path) -> None:
+    portable = tmp_path / "chaiNNer-C-portable"
+    src = _make_fake_portable(portable)
+    foreign = src / "packages" / "chaiNNer_pytorch" / "sdcpp_addon.py"
+    foreign.write_text(
+        "# user custom file - must not be overwritten\n", encoding="utf-8"
+    )
+
+    status = _run_installer("-Target", str(portable), "-CheckStatus")
+    assert status.returncode == 0, status.stderr + status.stdout
+    report = json.loads(status.stdout)
+    assert report["compatibility"]["compatible"] is False
+    assert any("sdcpp_addon.py" in b for b in report["compatibility"]["blockers"])
+
+    attempt = _run_installer("-Target", str(portable))
+    assert attempt.returncode != 0
+    assert foreign.read_text(encoding="utf-8").startswith("# user custom file")
+
+
+def test_installer_detects_missing_core_contracts(tmp_path: Path) -> None:
+    portable = tmp_path / "chaiNNer-C-broken-fork"
+    src = _make_fake_portable(portable)
+    # Adding server.py triggers strict core contract checks.
+    (src / "server.py").write_text("# mock server\n", encoding="utf-8")
+
+    status = _run_installer("-Target", str(portable), "-CheckStatus")
+    assert status.returncode == 0, status.stderr + status.stdout
+    report = json.loads(status.stdout)
+    assert report["compatibility"]["compatible"] is False
+    assert any("SharedCache" in b for b in report["compatibility"]["blockers"])
+
+
+def test_uninstall_refuses_to_delete_upstream_files(tmp_path: Path) -> None:
+    portable = tmp_path / "chaiNNer-C-tampered"
+    src = _make_fake_portable(portable)
+    sentinel = src / "packages" / "chaiNNer_pytorch" / "__init__.py"
+    before = sentinel.read_text(encoding="utf-8")
+
+    ns = src / "_chainner_addons"
+    ns.mkdir(parents=True)
+    (ns / "installed_manifest.json").write_text(
+        json.dumps(
+            {
+                "managed_by": "chaiNNer-C-Addons",
+                "installed_ids": ["sdcpp"],
+                "installed_paths": ["packages/chaiNNer_pytorch/__init__.py"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = _run_installer("-Target", str(portable), "-Uninstall")
+    assert res.returncode != 0
+    assert sentinel.is_file()
+    assert sentinel.read_text(encoding="utf-8") == before

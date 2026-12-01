@@ -1,13 +1,14 @@
-<#
+﻿<#
 .SYNOPSIS
-    Additive drop-in installer / uninstaller / checker for chaiNNer-C-Addons
-    on top of Rift73/chaiNNer-C (v0.3.14+ portable builds or dev checkouts).
+    Additive drop-in installer / uninstaller / compatibility checker for
+    chaiNNer-C-Addons on top of Rift73/chaiNNer-C (v0.3.14+ portable or dev).
 
 .DESCRIPTION
     Never modifies or overwrites any upstream Rift73 files.
-    Installs addon packages under `<src>\_chainner_addons\<subpackage>` and thin
-    loader shims under `<src>\packages\<pkg>\`, recording every installed path
-    in `<src>\_chainner_addons\installed_manifest.json` for clean removal.
+    Runs pre-flight compatibility & collision checks before touching disk,
+    writes a persistent log file, records managed paths in
+    `<src>\_chainner_addons\installed_manifest.json`, and verifies upstream
+    integrity after uninstall.
 #>
 [CmdletBinding()]
 param(
@@ -31,6 +32,8 @@ param(
 
     [string]$PythonExe,
 
+    [string]$LogFile,
+
     [switch]$Uninstall,
 
     [switch]$DryRun
@@ -39,6 +42,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+# Ensure UTF-8 console output so parent GUI / redirected streams never garble text.
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {
+}
+
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ManifestPath = Join-Path $RepoRoot "addons.json"
 if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
@@ -46,6 +55,28 @@ if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
 }
 $PackManifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Namespace = [string]$PackManifest.addons_namespace
+
+if ([string]::IsNullOrWhiteSpace($LogFile)) {
+    $defaultLogDir = Join-Path $env:LOCALAPPDATA "chaiNNer-C-Addons\logs"
+    $LogFile = Join-Path $defaultLogDir "installer.log"
+}
+
+function Write-LogLine {
+    param([string]$Message)
+    Write-Host $Message
+    if (-not $CheckStatus -and -not [string]::IsNullOrWhiteSpace($LogFile)) {
+        try {
+            $dir = Split-Path -Parent $LogFile
+            if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+                New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            }
+            $stamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::AppendAllText($LogFile, "[$stamp] $Message`r`n", $utf8NoBom)
+        } catch {
+        }
+    }
+}
 
 function Write-Utf8NoBom {
     param(
@@ -107,6 +138,170 @@ function Find-EmbeddedPython {
     return $null
 }
 
+function Get-CompatibilityReport {
+    param(
+        [hashtable]$LayoutInfo,
+        [object[]]$ReadyAddonsList,
+        [string]$InstalledManifestPath
+    )
+
+    $root = $LayoutInfo.root
+    $src = $LayoutInfo.src
+    $blockers = New-Object System.Collections.Generic.List[string]
+    $warnings = New-Object System.Collections.Generic.List[string]
+
+    # Detect UI / build flavor
+    $hasNativeUi = (Test-Path -LiteralPath (Join-Path $root "resources\editor") -PathType Container) -or
+                   (Test-Path -LiteralPath (Join-Path $root "release-files.txt") -PathType Leaf)
+    $hasElectron = Test-Path -LiteralPath (Join-Path $root "chrome_100_percent.pak") -PathType Leaf
+    $uiKind = if ($LayoutInfo.kind -eq "source") {
+        "source"
+    } elseif ($hasNativeUi -and -not $hasElectron) {
+        "native (v0.3.14+)"
+    } elseif ($hasElectron) {
+        "electron (legacy <= v0.3.13)"
+    } else {
+        "unknown"
+    }
+
+    if ($hasElectron) {
+        $warnings.Add("Обнаружена старая Electron-сборка (chrome_100_percent.pak). Аддоны рассчитаны на нативный Rift73 v0.3.14+.")
+    }
+
+    # Check if backend hooks expected by our addons exist (skip strict check on minimal synthetic test stubs without server.py)
+    $serverPy = Join-Path $src "server.py"
+    if (Test-Path -LiteralPath $serverPy -PathType Leaf) {
+        $contracts = @(
+            @{ rel = "api\api.py"; pattern = "def node_modules"; desc = "загрузчик модулей api.registry.node_modules()" },
+            @{ rel = "packages\chaiNNer_pytorch\__init__.py"; pattern = "add_package"; desc = "регистрация пакета chaiNNer_pytorch" },
+            @{ rel = "packages\chaiNNer_pytorch\settings.py"; pattern = "def get_settings"; desc = "настройки PyTorch (get_settings)" },
+            @{ rel = "nodes\impl\tensorrt\cache.py"; pattern = "class SharedCache"; desc = "общий кэш SharedCache" },
+            @{ rel = "nodes\impl\pytorch\resource_cache.py"; pattern = "def allow_model_reuse"; desc = "политика кэша allow_model_reuse" },
+            @{ rel = "nodes\impl\pytorch\utils.py"; pattern = "def safe_cuda_cache_empty"; desc = "очистка VRAM safe_cuda_cache_empty" }
+        )
+        foreach ($c in $contracts) {
+            $full = Join-Path $src $c.rel
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                $blockers.Add("Отсутствует требуемый файл ядра chaiNNer-C: $($c.rel) ($($c.desc)).")
+                continue
+            }
+            $content = Get-Content -LiteralPath $full -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($null -eq $content -or -not $content.Contains($c.pattern)) {
+                $blockers.Add("Несовместимый API в $($c.rel): не найдено '$($c.pattern)' ($($c.desc)).")
+            }
+        }
+    }
+
+    # Detect fork / pre-existing custom node files
+    $forkMarkers = @(
+        @{ rel = "packages\chaiNNer_tensorrt\tensorrt\utility\build_fft_engine.py"; label = "Build FFT Engine (форк)" },
+        @{ rel = "packages\chaiNNer_pytorch\pytorch\processing\upscale_image_kandinsky_sr.py"; label = "Kandinsky ImageSR (старый форк)" },
+        @{ rel = "packages\chaiNNer_pytorch\pytorch\restoration\upscale_image_rfmsr.py"; label = "RFMSR 1.4B (форк)" }
+    )
+    $detectedForkItems = @()
+    foreach ($m in $forkMarkers) {
+        if (Test-Path -LiteralPath (Join-Path $src $m.rel) -PathType Leaf) {
+            $detectedForkItems += $m.label
+        }
+    }
+    if ($detectedForkItems.Count -gt 0) {
+        $warnings.Add("Обнаружены файлы кастомного форка: $($detectedForkItems -join ', '). Возможны дубли нод.")
+    }
+
+    # Detect entrypoint collisions with unmanaged third-party files
+    $managedPaths = @()
+    if (Test-Path -LiteralPath $InstalledManifestPath -PathType Leaf) {
+        try {
+            $existing = Get-Content -LiteralPath $InstalledManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $managedPaths = @($existing.installed_paths)
+        } catch {
+        }
+    }
+    foreach ($addon in $ReadyAddonsList) {
+        foreach ($ep in @($addon.entrypoints)) {
+            $targetRel = [string]$ep.target
+            $targetFull = Join-Path $src $targetRel
+            if (Test-Path -LiteralPath $targetFull -PathType Leaf) {
+                $normTarget = $targetRel.Replace("/", "\").ToLowerInvariant()
+                $isManaged = $false
+                foreach ($mp in $managedPaths) {
+                    if (([string]$mp).Replace("/", "\").ToLowerInvariant() -eq $normTarget) {
+                        $isManaged = $true
+                        break
+                    }
+                }
+                if (-not $isManaged) {
+                    $head = Get-Content -LiteralPath $targetFull -TotalCount 3 -Encoding UTF8 -ErrorAction SilentlyContinue
+                    if (-not (($head -join "`n").Contains("Drop-in entrypoint for Rift73/chaiNNer-C"))) {
+                        $blockers.Add("Конфликт файла: '$targetRel' уже существует и не принадлежит chaiNNer-C-Addons. Установка отменена, чтобы не перезаписать чужой файл.")
+                    }
+                }
+            }
+        }
+    }
+
+    return [ordered]@{
+        compatible      = ($blockers.Count -eq 0)
+        ui_kind         = $uiKind
+        is_custom_fork  = ($detectedForkItems.Count -gt 0)
+        fork_items      = @($detectedForkItems)
+        blockers        = @($blockers)
+        warnings        = @($warnings)
+    }
+}
+
+function Assert-SafeRemovalPath {
+    param(
+        [string]$SrcRoot,
+        [string]$RelativePath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RelativePath)) {
+        throw "Refusing to remove empty path."
+    }
+    $normRel = $RelativePath.Replace("/", "\").TrimStart("\")
+    if ($normRel.Contains("..")) {
+        throw "Refusing unsafe relative path with '..': $RelativePath"
+    }
+
+    $srcFull = (Resolve-Path -LiteralPath $SrcRoot).Path.TrimEnd("\")
+    $candidateFull = [System.IO.Path]::GetFullPath((Join-Path $srcFull $normRel))
+    if (-not $candidateFull.StartsWith("$srcFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to remove path outside backend src: $candidateFull"
+    }
+
+    # Never allow removing core upstream files.
+    $protectedRel = @(
+        "server.py",
+        "api",
+        "api\api.py",
+        "nodes",
+        "packages",
+        "packages\chaiNNer_pytorch",
+        "packages\chaiNNer_pytorch\__init__.py",
+        "packages\chaiNNer_standard",
+        "packages\chaiNNer_tensorrt"
+    )
+    foreach ($prot in $protectedRel) {
+        if ($normRel.Equals($prot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to remove protected upstream path: $normRel"
+        }
+    }
+
+    # Must be either inside _chainner_addons\ or a managed entrypoint file.
+    if ($normRel.StartsWith("$Namespace\", [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $candidateFull
+    }
+    if (Test-Path -LiteralPath $candidateFull -PathType Leaf) {
+        $head = Get-Content -LiteralPath $candidateFull -TotalCount 5 -Encoding UTF8 -ErrorAction SilentlyContinue
+        if (($head -join "`n").Contains("Drop-in entrypoint for Rift73/chaiNNer-C")) {
+            return $candidateFull
+        }
+        throw "Refusing to delete '$normRel': file does not contain chaiNNer-C-Addons entrypoint marker."
+    }
+    return $candidateFull
+}
+
 function Remove-InstalledPath {
     param([string]$PathToRemove)
 
@@ -114,7 +309,7 @@ function Remove-InstalledPath {
         return
     }
     if ($DryRun) {
-        Write-Host "[DRY-RUN] Remove: $PathToRemove"
+        Write-LogLine "[DRY-RUN] Remove: $PathToRemove"
         return
     }
     $item = Get-Item -LiteralPath $PathToRemove -Force
@@ -125,7 +320,7 @@ function Remove-InstalledPath {
     } else {
         Remove-Item -LiteralPath $PathToRemove -Force
     }
-    Write-Host "[REMOVED] $PathToRemove"
+    Write-LogLine "[REMOVED] $PathToRemove"
 }
 
 function Copy-CleanPythonTree {
@@ -135,7 +330,7 @@ function Copy-CleanPythonTree {
     )
 
     if ($DryRun) {
-        Write-Host "[DRY-RUN] Copy tree: $SourceDir -> $DestDir"
+        Write-LogLine "[DRY-RUN] Copy tree: $SourceDir -> $DestDir"
         return
     }
     Remove-InstalledPath -PathToRemove $DestDir
@@ -184,26 +379,26 @@ function Install-OptionalPipPackages {
         return
     }
     if ([string]::IsNullOrWhiteSpace($PyExe)) {
-        Write-Host "[WARN] Embedded Python not found; skipping pip dependencies for '$($Addon.id)'."
+        Write-LogLine "[WARN] Embedded Python not found; skipping pip dependencies for '$($Addon.id)'."
         return
     }
     foreach ($dep in $items) {
         $importName = [string]$dep.import_name
         $spec = [string]$dep.spec
         if (Test-PythonModuleInstalled -PyExe $PyExe -ModuleName $importName) {
-            Write-Host "[PIP] Already installed: $importName ($($dep.label))"
+            Write-LogLine "[PIP] Already installed: $importName ($($dep.label))"
             continue
         }
         if ($DryRun) {
-            Write-Host "[DRY-RUN] $PyExe -m pip install `"$spec`""
+            Write-LogLine "[DRY-RUN] $PyExe -m pip install `"$spec`""
             continue
         }
-        Write-Host "[PIP] Installing $($dep.label)..."
-        & $PyExe -m pip install $spec
+        Write-LogLine "[PIP] Installing $($dep.label)..."
+        & $PyExe -m pip install $spec 2>&1 | ForEach-Object { Write-LogLine "  $_" }
         if ($LASTEXITCODE -ne 0) {
-            Write-Host "[WARN] pip install failed for '$($dep.label)' (exit $LASTEXITCODE). You can retry later."
+            Write-LogLine "[WARN] pip install failed for '$($dep.label)' (exit $LASTEXITCODE). You can retry later."
         } else {
-            Write-Host "[PIP] Installed: $($dep.label)"
+            Write-LogLine "[PIP] Installed: $($dep.label)"
         }
     }
 }
@@ -221,7 +416,7 @@ function Download-AddonBinaryAsset {
     $requiredFile = Join-Path $targetDir ([string]$binMeta.required_file)
 
     if (Test-Path -LiteralPath $requiredFile -PathType Leaf) {
-        Write-Host "[BIN] Present: $requiredFile"
+        Write-LogLine "[BIN] Present: $requiredFile"
         return
     }
 
@@ -232,23 +427,23 @@ function Download-AddonBinaryAsset {
     }
 
     if ($DryRun) {
-        Write-Host "[DRY-RUN] Check GitHub Release '$repo' for asset '$assetName' -> $targetDir"
+        Write-LogLine "[DRY-RUN] Check GitHub Release '$repo' for asset '$assetName' -> $targetDir"
         return
     }
 
-    Write-Host "[BIN] Checking GitHub Releases ($repo) for $assetName..."
+    Write-LogLine "[BIN] Checking GitHub Releases ($repo) for $assetName..."
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $headers = @{ "User-Agent" = "chaiNNer-C-Addons-Installer" }
         $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers $headers -TimeoutSec 15
         $asset = @($release.assets | Where-Object { $_.name -eq $assetName }) | Select-Object -First 1
         if (-not $asset) {
-            Write-Host "[INFO] Asset '$assetName' is not published in latest GitHub Release yet (addon stays functional without it)."
+            Write-LogLine "[INFO] Asset '$assetName' is not published in latest GitHub Release yet (addon stays functional without it)."
             return
         }
         $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) ("chainner-addon-" + [Guid]::NewGuid().ToString("N") + ".zip")
         try {
-            Write-Host "[BIN] Downloading $($asset.browser_download_url)..."
+            Write-LogLine "[BIN] Downloading $($asset.browser_download_url)..."
             Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tempZip -Headers $headers -UseBasicParsing -TimeoutSec 120
             $expectedSha = [string]$binMeta.sha256
             if (-not [string]::IsNullOrWhiteSpace($expectedSha)) {
@@ -256,18 +451,18 @@ function Download-AddonBinaryAsset {
                 if ($actualSha -ne $expectedSha.ToLowerInvariant()) {
                     throw "SHA-256 mismatch for ${assetName}: expected $expectedSha, got $actualSha"
                 }
-                Write-Host "[BIN] SHA-256 verified."
+                Write-LogLine "[BIN] SHA-256 verified."
             }
             New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
             Expand-Archive -LiteralPath $tempZip -DestinationPath $targetDir -Force
-            Write-Host "[BIN] Extracted $assetName -> $targetDir"
+            Write-LogLine "[BIN] Extracted $assetName -> $targetDir"
         } finally {
             if (Test-Path -LiteralPath $tempZip) {
                 Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue
             }
         }
     } catch {
-        Write-Host "[INFO] Could not download '$assetName' from GitHub Releases ($($_.Exception.Message)). You can place files into '$targetDir' manually later."
+        Write-LogLine "[INFO] Could not download '$assetName' from GitHub Releases ($($_.Exception.Message)). You can place files into '$targetDir' manually later."
     }
 }
 
@@ -279,11 +474,11 @@ function Invoke-SmokeTest {
     )
 
     if ([string]::IsNullOrWhiteSpace($PyExe)) {
-        Write-Host "[WARN] Smoke-test skipped: embedded Python was not found."
+        Write-LogLine "[WARN] Smoke-test skipped: embedded Python was not found."
         return $true
     }
     if ($DryRun) {
-        Write-Host "[DRY-RUN] Smoke-test using $PyExe"
+        Write-LogLine "[DRY-RUN] Smoke-test using $PyExe"
         return $true
     }
 
@@ -317,13 +512,13 @@ print('SMOKE OK:', expected)
             } else {
                 $env:PYTHONPATH = "$SrcDir;$prevPythonPath"
             }
-            Write-Host "[SMOKE] Testing addon '$($addon.id)' with $PyExe..."
+            Write-LogLine "[SMOKE] Testing addon '$($addon.id)' with $PyExe..."
             $output = & $PyExe -c $pyCode 2>&1
             foreach ($line in $output) {
-                Write-Host "  $line"
+                Write-LogLine "  $line"
             }
             if ($LASTEXITCODE -ne 0) {
-                Write-Host "[FAIL] Smoke-test failed for '$($addon.id)' (exit $LASTEXITCODE)."
+                Write-LogLine "[FAIL] Smoke-test failed for '$($addon.id)' (exit $LASTEXITCODE)."
                 $allOk = $false
             }
         } finally {
@@ -338,6 +533,8 @@ $BackendSrc = $Layout.src
 $EmbeddedPython = Find-EmbeddedPython -RootPath $Layout.root -OverrideExe $PythonExe
 $NamespaceDir = Join-Path $BackendSrc $Namespace
 $InstalledManifestFile = Join-Path $NamespaceDir "installed_manifest.json"
+$ReadyAddons = @($PackManifest.addons | Where-Object { $_.status -eq "ready" })
+$Compat = Get-CompatibilityReport -LayoutInfo $Layout -ReadyAddonsList $ReadyAddons -InstalledManifestPath $InstalledManifestFile
 
 if ($CheckStatus) {
     $installedIds = @()
@@ -364,12 +561,12 @@ if ($CheckStatus) {
             )
         }
         $addonStatuses += [ordered]@{
-            id           = [string]$addon.id
-            stage        = [int]$addon.stage
-            status       = [string]$addon.status
-            title        = [string]$addon.title
-            installed    = $isInstalled
-            has_binary   = $hasBinary
+            id         = [string]$addon.id
+            stage      = [int]$addon.stage
+            status     = [string]$addon.status
+            title      = [string]$addon.title
+            installed  = $isInstalled
+            has_binary = $hasBinary
         }
     }
 
@@ -380,28 +577,34 @@ if ($CheckStatus) {
         embedded_python = $EmbeddedPython
         installed_mode  = $installedMode
         installed_ids   = $installedIds
+        compatibility   = $Compat
         addons          = $addonStatuses
+        log_file        = $LogFile
     }
     Write-Output ($report | ConvertTo-Json -Depth 6)
     exit 0
 }
 
-Write-Host "chaiNNer-C backend src: $BackendSrc ($($Layout.kind))"
+Write-LogLine "chaiNNer-C backend src: $BackendSrc ($($Layout.kind), UI: $($Compat.ui_kind))"
+Write-LogLine "Log file: $LogFile"
 if ($EmbeddedPython) {
-    Write-Host "Embedded Python: $EmbeddedPython"
+    Write-LogLine "Embedded Python: $EmbeddedPython"
 } else {
-    Write-Host "Embedded Python: not detected"
+    Write-LogLine "Embedded Python: not detected"
+}
+foreach ($warn in @($Compat.warnings)) {
+    Write-LogLine "[WARN] $warn"
 }
 
 if ($Uninstall) {
     if (-not (Test-Path -LiteralPath $InstalledManifestFile -PathType Leaf)) {
-        Write-Host "No installed_manifest.json found under $NamespaceDir; nothing to uninstall."
+        Write-LogLine "No installed_manifest.json found under $NamespaceDir; nothing to uninstall."
         exit 0
     }
     $installed = Get-Content -LiteralPath $InstalledManifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
     foreach ($relPath in @($installed.installed_paths)) {
-        $fullPath = Join-Path $BackendSrc $relPath
-        Remove-InstalledPath -PathToRemove $fullPath
+        $safeFull = Assert-SafeRemovalPath -SrcRoot $BackendSrc -RelativePath ([string]$relPath)
+        Remove-InstalledPath -PathToRemove $safeFull
     }
     Remove-InstalledPath -PathToRemove $InstalledManifestFile
     Remove-InstalledPath -PathToRemove (Join-Path $NamespaceDir "__init__.py")
@@ -410,17 +613,28 @@ if ($Uninstall) {
         $remaining = @(Get-ChildItem -LiteralPath $NamespaceDir -Force)
         if ($remaining.Count -eq 0) {
             Remove-Item -LiteralPath $NamespaceDir -Force
-            Write-Host "[REMOVED] $NamespaceDir"
+            Write-LogLine "[REMOVED] $NamespaceDir"
         }
     }
-    Write-Host "Uninstall complete."
+
+    # Verify core upstream files remain intact after cleanup
+    $upstreamOk = Test-Path -LiteralPath (Join-Path $BackendSrc "packages\chaiNNer_pytorch\__init__.py") -PathType Leaf
+    if (-not $upstreamOk) {
+        throw "Post-uninstall integrity check failed: packages\chaiNNer_pytorch\__init__.py is missing!"
+    }
+    Write-LogLine "[VERIFY-CLEAN] Upstream chaiNNer-C files intact: OK"
+    Write-LogLine "Uninstall complete."
     exit 0
 }
 
 if ($VerifyOnly) {
     if (-not (Test-Path -LiteralPath $InstalledManifestFile -PathType Leaf)) {
-        Write-Host "[WARN] No installed addons found in $NamespaceDir."
-        exit 1
+        Write-LogLine "[INFO] Аддоны ещё не установлены в эту папку (нажмите «Установить / Обновить»)."
+        exit 0
+    }
+    if (-not $Compat.compatible) {
+        foreach ($b in @($Compat.blockers)) { Write-LogLine "[BLOCKER] $b" }
+        exit 2
     }
     $existing = Get-Content -LiteralPath $InstalledManifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
     $ids = @($existing.installed_ids)
@@ -429,13 +643,17 @@ if ($VerifyOnly) {
     if (-not $ok) {
         exit 2
     }
-    Write-Host "Verification complete: OK"
+    Write-LogLine "Verification complete: OK"
     exit 0
 }
 
-# Smoke-test only mode when -SmokeTest is given without explicit install changes?
-# No: allow both combined (-SmokeTest after install) AND standalone check when installed.
-$ReadyAddons = @($PackManifest.addons | Where-Object { $_.status -eq "ready" })
+if (-not $Compat.compatible) {
+    foreach ($b in @($Compat.blockers)) {
+        Write-LogLine "[BLOCKER] $b"
+    }
+    throw "Pre-flight compatibility check failed ($($Compat.blockers.Count) blocker(s)). See log above."
+}
+
 if ($Addons.Count -gt 0) {
     $Selected = @()
     foreach ($id in $Addons) {
@@ -461,7 +679,7 @@ if (-not $DryRun) {
     $initPy = Join-Path $NamespaceDir "__init__.py"
     Write-Utf8NoBom -Path $initPy -Content '"""Installed drop-in addons for chaiNNer-C (managed by chaiNNer-C-Addons)."""'
 } else {
-    Write-Host "[DRY-RUN] Ensure namespace dir: $NamespaceDir"
+    Write-LogLine "[DRY-RUN] Ensure namespace dir: $NamespaceDir"
 }
 
 foreach ($addon in $Selected) {
@@ -475,15 +693,15 @@ foreach ($addon in $Selected) {
 
     if ($Mode -eq "junction") {
         if ($DryRun) {
-            Write-Host "[DRY-RUN] Junction: $dstDir -> $srcDir"
+            Write-LogLine "[DRY-RUN] Junction: $dstDir -> $srcDir"
         } else {
             Remove-InstalledPath -PathToRemove $dstDir
             New-Item -ItemType Junction -Path $dstDir -Target $srcDir | Out-Null
-            Write-Host "[JUNCTION] $dstDir -> $srcDir"
+            Write-LogLine "[JUNCTION] $dstDir -> $srcDir"
         }
     } else {
         Copy-CleanPythonTree -SourceDir $srcDir -DestDir $dstDir
-        Write-Host "[COPIED] $dstDir"
+        Write-LogLine "[COPIED] $dstDir"
     }
     $InstalledPaths.Add((Join-Path $Namespace ([string]$addon.target_subpackage)))
 
@@ -495,13 +713,13 @@ foreach ($addon in $Selected) {
             if ($binFiles.Count -gt 0) {
                 $binDst = Join-Path $dstDir "bin"
                 if ($DryRun) {
-                    Write-Host "[DRY-RUN] Copy $($binFiles.Count) binary file(s) -> $binDst"
+                    Write-LogLine "[DRY-RUN] Copy $($binFiles.Count) binary file(s) -> $binDst"
                 } else {
                     New-Item -ItemType Directory -Force -Path $binDst | Out-Null
                     foreach ($file in $binFiles) {
                         Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $binDst $file.Name) -Force
                     }
-                    Write-Host "[BIN] Copied $($binFiles.Count) file(s) to $binDst"
+                    Write-LogLine "[BIN] Copied $($binFiles.Count) file(s) to $binDst"
                 }
             }
         }
@@ -522,10 +740,10 @@ foreach ($addon in $Selected) {
             throw "Target package directory does not exist in chaiNNer-C: $epParent"
         }
         if ($DryRun) {
-            Write-Host "[DRY-RUN] Entrypoint: $epSrc -> $epDst"
+            Write-LogLine "[DRY-RUN] Entrypoint: $epSrc -> $epDst"
         } else {
             Copy-Item -LiteralPath $epSrc -Destination $epDst -Force
-            Write-Host "[ENTRYPOINT] $epDst"
+            Write-LogLine "[ENTRYPOINT] $epDst"
         }
         $InstalledPaths.Add([string]$ep.target)
     }
@@ -538,6 +756,7 @@ foreach ($addon in $Selected) {
 }
 
 $record = [ordered]@{
+    managed_by      = "chaiNNer-C-Addons"
     pack_name       = $PackManifest.pack_name
     schema_version  = $PackManifest.schema_version
     mode            = $Mode
@@ -547,11 +766,11 @@ $record = [ordered]@{
 }
 
 if ($DryRun) {
-    Write-Host "[DRY-RUN] Write manifest: $InstalledManifestFile"
+    Write-LogLine "[DRY-RUN] Write manifest: $InstalledManifestFile"
 } else {
     Write-Utf8NoBom -Path $InstalledManifestFile -Content ($record | ConvertTo-Json -Depth 5)
-    Write-Host "[MANIFEST] $InstalledManifestFile"
-    Write-Host "Installed addons: $($InstalledIds -join ', ')"
+    Write-LogLine "[MANIFEST] $InstalledManifestFile"
+    Write-LogLine "Installed addons: $($InstalledIds -join ', ')"
 }
 
 if ($SmokeTest) {

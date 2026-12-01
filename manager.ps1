@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     Modern WPF GUI manager for chaiNNer-C-Addons (DirectX hardware-accelerated,
-    flicker-free, DPI/AA-crisp, zero external dependencies on Windows 10/11).
+    flicker-free, DPI/AA-crisp, non-blocking async runner with live log & cancel).
 #>
 [CmdletBinding()]
 param(
@@ -17,11 +17,106 @@ Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 
+# Native C# process runner so OutputDataReceived / Exited NEVER depend on the
+# PowerShell Runspace event queue (which is paused during Window.ShowDialog()).
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+
+public sealed class AddonProcessRunner : IDisposable {
+    private readonly Process _proc;
+    private readonly ConcurrentQueue<string> _lines = new ConcurrentQueue<string>();
+    private readonly object _fileLock = new object();
+    private readonly string _logPath;
+    private volatile bool _exited = false;
+    private volatile bool _cancelled = false;
+    private int _exitCode = -1;
+
+    public bool HasExited { get { return _exited; } }
+    public bool WasCancelled { get { return _cancelled; } }
+    public int ExitCode { get { return _exitCode; } }
+
+    public AddonProcessRunner(string fileName, string arguments, string logPath) {
+        _logPath = logPath;
+        if (!string.IsNullOrEmpty(_logPath)) {
+            string dir = Path.GetDirectoryName(_logPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        }
+
+        _proc = new Process();
+        _proc.StartInfo.FileName = fileName;
+        _proc.StartInfo.Arguments = arguments;
+        _proc.StartInfo.UseShellExecute = false;
+        _proc.StartInfo.CreateNoWindow = true;
+        _proc.StartInfo.RedirectStandardOutput = true;
+        _proc.StartInfo.RedirectStandardError = true;
+        _proc.StartInfo.StandardOutputEncoding = Encoding.UTF8;
+        _proc.StartInfo.StandardErrorEncoding = Encoding.UTF8;
+        _proc.EnableRaisingEvents = true;
+
+        _proc.OutputDataReceived += (s, e) => { if (e.Data != null) Enqueue(e.Data); };
+        _proc.ErrorDataReceived += (s, e) => { if (e.Data != null) Enqueue("[ERR] " + e.Data); };
+        _proc.Exited += (s, e) => {
+            try { _exitCode = _proc.ExitCode; } catch { _exitCode = -1; }
+            _exited = true;
+        };
+    }
+
+    private void Enqueue(string line) {
+        _lines.Enqueue(line);
+        if (!string.IsNullOrEmpty(_logPath)) {
+            try {
+                lock (_fileLock) {
+                    string stamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                    File.AppendAllText(_logPath, "[" + stamp + "] " + line + "\r\n", new UTF8Encoding(false));
+                }
+            } catch {
+            }
+        }
+    }
+
+    public void Start() {
+        _proc.Start();
+        _proc.BeginOutputReadLine();
+        _proc.BeginErrorReadLine();
+    }
+
+    public string[] DrainLines() {
+        var list = new System.Collections.Generic.List<string>();
+        string item;
+        while (_lines.TryDequeue(out item)) {
+            list.Add(item);
+        }
+        return list.ToArray();
+    }
+
+    public void Cancel() {
+        _cancelled = true;
+        try {
+            if (!_proc.HasExited) {
+                _proc.Kill();
+            }
+        } catch {
+        }
+        _exited = true;
+    }
+
+    public void Dispose() {
+        try { _proc.Dispose(); } catch { }
+    }
+}
+"@
+
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ManifestPath = Join-Path $RepoRoot "addons.json"
 $InstallerScript = Join-Path $RepoRoot "install.ps1"
 $SettingsDir = Join-Path $env:LOCALAPPDATA "chaiNNer-C-Addons"
 $SettingsFile = Join-Path $SettingsDir "settings.json"
+$LogsDir = Join-Path $SettingsDir "logs"
+$ManagerLogFile = Join-Path $LogsDir "manager.log"
 
 if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
     throw "Не найден файл addons.json рядом с manager.ps1"
@@ -99,9 +194,19 @@ function Get-TargetStatus {
     param([string]$FolderPath)
     if (-not (Test-ChaiNNerFolder $FolderPath)) { return $null }
     try {
-        $jsonText = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $InstallerScript -Target $FolderPath -CheckStatus 2>$null
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($jsonText -join ""))) {
-            return (($jsonText -join "`n") | ConvertFrom-Json)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = "powershell.exe"
+        $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$InstallerScript`" -Target `"$FolderPath`" -CheckStatus"
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $out = $p.StandardOutput.ReadToEnd()
+        $p.WaitForExit(15000) | Out-Null
+        if ($p.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($out)) {
+            return ($out | ConvertFrom-Json)
         }
     } catch {
     }
@@ -120,8 +225,8 @@ function New-Brush {
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="chaiNNer-C Addons Manager"
-    Width="840" Height="740"
-    MinWidth="680" MinHeight="620"
+    Width="860" Height="760"
+    MinWidth="720" MinHeight="640"
     WindowStartupLocation="CenterScreen"
     Background="#161920"
     Foreground="#E6EAF2"
@@ -138,7 +243,7 @@ function New-Brush {
             <Setter Property="Foreground" Value="#E6EAF2"/>
             <Setter Property="BorderBrush" Value="#363D4E"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Padding" Value="14,7"/>
+            <Setter Property="Padding" Value="12,7"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -160,7 +265,7 @@ function New-Brush {
                                 <Setter TargetName="Bd" Property="Background" Value="#1E232E"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.42"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -192,12 +297,18 @@ function New-Brush {
                                 <Setter TargetName="Bd" Property="Background" Value="#1D4ED8"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.42"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+        </Style>
+
+        <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="#7F1D1D"/>
+            <Setter Property="BorderBrush" Value="#B91C1C"/>
+            <Setter Property="Foreground" Value="#FEE2E2"/>
         </Style>
 
         <Style TargetType="CheckBox">
@@ -211,14 +322,14 @@ function New-Brush {
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*" MinHeight="220"/>
+            <RowDefinition Height="*" MinHeight="200"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="155" MinHeight="110"/>
+            <RowDefinition Height="175" MinHeight="120"/>
         </Grid.RowDefinitions>
 
         <!-- Row 0: Header -->
-        <StackPanel Grid.Row="0" Margin="0,0,0,14">
+        <StackPanel Grid.Row="0" Margin="0,0,0,12">
             <TextBlock Text="chaiNNer-C Addons Manager" FontSize="20" FontWeight="SemiBold" Foreground="#F3F6FC"/>
             <TextBlock Text="Аддитивный установщик поверх портативной сборки Rift73 v0.3.14+ — оригинальные файлы не изменяются."
                        Foreground="#94A0B8" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap"/>
@@ -228,6 +339,7 @@ function New-Brush {
         <Border Grid.Row="1" Background="#1D212B" BorderBrush="#2D3342" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,12">
             <Grid>
                 <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
@@ -247,6 +359,8 @@ function New-Brush {
 
                 <TextBlock x:Name="LblTargetStatus" Grid.Row="2" Grid.ColumnSpan="2"
                            FontSize="12" Margin="0,8,0,0" TextWrapping="Wrap"/>
+                <TextBlock x:Name="LblCompatWarning" Grid.Row="3" Grid.ColumnSpan="2"
+                           FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
             </Grid>
         </Border>
 
@@ -292,15 +406,20 @@ function New-Brush {
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
 
             <Button x:Name="BtnInstall" Grid.Column="0" Style="{StaticResource PrimaryButton}"
-                    Content="Установить / Обновить" Margin="0,0,10,0" MinWidth="185"/>
-            <Button x:Name="BtnVerify" Grid.Column="1" Content="Проверить установку" Margin="0,0,10,0" MinWidth="160"/>
-            <Button x:Name="BtnUninstall" Grid.Column="2" Content="Удалить все аддоны" Margin="0,0,10,0" MinWidth="155"/>
-            <Button x:Name="BtnReleases" Grid.Column="4" Content="GitHub Releases" MinWidth="135"/>
+                    Content="Установить / Обновить" Margin="0,0,8,0" MinWidth="175"/>
+            <Button x:Name="BtnVerify" Grid.Column="1" Content="Проверить" Margin="0,0,8,0" MinWidth="105"/>
+            <Button x:Name="BtnUninstall" Grid.Column="2" Content="Удалить аддоны" Margin="0,0,8,0" MinWidth="130"/>
+            <Button x:Name="BtnCancel" Grid.Column="3" Style="{StaticResource DangerButton}"
+                    Content="Отмена" Margin="0,0,8,0" MinWidth="85" Visibility="Collapsed"/>
+            <Button x:Name="BtnOpenLog" Grid.Column="5" Content="Открыть лог" Margin="0,0,8,0" MinWidth="105"/>
+            <Button x:Name="BtnReleases" Grid.Column="6" Content="Releases" MinWidth="90"/>
         </Grid>
 
         <!-- Row 5: Output log -->
@@ -327,6 +446,7 @@ $window = [Windows.Markup.XamlReader]::Load($reader)
 $txtTarget = $window.FindName("TxtTarget")
 $btnBrowse = $window.FindName("BtnBrowse")
 $lblTargetStatus = $window.FindName("LblTargetStatus")
+$lblCompatWarning = $window.FindName("LblCompatWarning")
 $addonsHost = $window.FindName("AddonsHost")
 $chkPip = $window.FindName("ChkPip")
 $chkDownloadBin = $window.FindName("ChkDownloadBin")
@@ -334,6 +454,8 @@ $chkSmoke = $window.FindName("ChkSmoke")
 $btnInstall = $window.FindName("BtnInstall")
 $btnVerify = $window.FindName("BtnVerify")
 $btnUninstall = $window.FindName("BtnUninstall")
+$btnCancel = $window.FindName("BtnCancel")
+$btnOpenLog = $window.FindName("BtnOpenLog")
 $btnReleases = $window.FindName("BtnReleases")
 $txtLog = $window.FindName("TxtLog")
 
@@ -350,6 +472,7 @@ $brushTextMuted = New-Brush "#8E99B0"
 $brushTextDim = New-Brush "#6B7387"
 $brushBadgeOk = New-Brush "#4ADE80"
 $brushBadgeWarn = New-Brush "#FBBF24"
+$brushBadgeErr = New-Brush "#F87171"
 $brushBadgeNeutral = New-Brush "#94A3B8"
 
 foreach ($addon in @($PackManifest.addons)) {
@@ -424,17 +547,25 @@ foreach ($addon in @($PackManifest.addons)) {
     [void]$addonsHost.Children.Add($card)
 }
 
-# ------------------------------------------------------------------ Logic
+# ------------------------------------------------------------------ Logic & Polling
 
 $script:IsBusy = $false
+$script:CurrentRunner = $null
+$script:LastCompatOk = $true
 
 function Append-Log {
     param([string]$Line)
-    $null = $window.Dispatcher.BeginInvoke([Action[string]]{
-        param($s)
-        $txtLog.AppendText("$s`r`n")
-        $txtLog.ScrollToEnd()
-    }, $Line)
+    $txtLog.AppendText("$Line`r`n")
+    $txtLog.ScrollToEnd()
+    try {
+        if (-not (Test-Path -LiteralPath $LogsDir -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+        }
+        $stamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::AppendAllText($ManagerLogFile, "[$stamp] $Line`r`n", $utf8NoBom)
+    } catch {
+    }
 }
 
 function Set-BusyState {
@@ -443,13 +574,18 @@ function Set-BusyState {
     $btnBrowse.IsEnabled = -not $Busy
     $txtTarget.IsEnabled = -not $Busy
     $valid = Test-ChaiNNerFolder $txtTarget.Text.Trim()
-    $btnInstall.IsEnabled = (-not $Busy) -and $valid
+    $btnInstall.IsEnabled = (-not $Busy) -and $valid -and $script:LastCompatOk
     $btnVerify.IsEnabled = (-not $Busy) -and $valid
     $btnUninstall.IsEnabled = (-not $Busy) -and $valid
+    $btnCancel.Visibility = if ($Busy) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
 }
 
 function Refresh-TargetStatus {
     $folder = $txtTarget.Text.Trim()
+    $lblCompatWarning.Visibility = [System.Windows.Visibility]::Collapsed
+    $lblCompatWarning.Text = ""
+    $script:LastCompatOk = $true
+
     if (-not (Test-ChaiNNerFolder $folder)) {
         $lblTargetStatus.Text = "Укажите папку с распакованным chaiNNer-C (должна содержать resources\src\packages\chaiNNer_pytorch)."
         $lblTargetStatus.Foreground = $brushBadgeWarn
@@ -472,8 +608,24 @@ function Refresh-TargetStatus {
 
     Save-LastTarget -Folder $folder
     $pyText = if ($status.embedded_python) { "встроенный Python найден" } else { "встроенный Python не найден" }
-    $lblTargetStatus.Text = "OK: найден chaiNNer-C ($($status.layout_kind), $pyText)"
+    $uiText = if ($status.compatibility) { $status.compatibility.ui_kind } else { $status.layout_kind }
+    $lblTargetStatus.Text = "OK: найден chaiNNer-C ($uiText, $pyText)"
     $lblTargetStatus.Foreground = $brushBadgeOk
+
+    if ($status.compatibility) {
+        $blockers = @($status.compatibility.blockers)
+        $warnings = @($status.compatibility.warnings)
+        if ($blockers.Count -gt 0) {
+            $script:LastCompatOk = $false
+            $lblCompatWarning.Text = "Несовместимость: " + ($blockers -join " | ")
+            $lblCompatWarning.Foreground = $brushBadgeErr
+            $lblCompatWarning.Visibility = [System.Windows.Visibility]::Visible
+        } elseif ($warnings.Count -gt 0) {
+            $lblCompatWarning.Text = "Предупреждение: " + ($warnings -join " | ")
+            $lblCompatWarning.Foreground = $brushBadgeWarn
+            $lblCompatWarning.Visibility = [System.Windows.Visibility]::Visible
+        }
+    }
 
     foreach ($item in @($status.addons)) {
         $id = [string]$item.id
@@ -491,6 +643,41 @@ function Refresh-TargetStatus {
     Set-BusyState -Busy $script:IsBusy
 }
 
+$pollTimer = New-Object System.Windows.Threading.DispatcherTimer
+$pollTimer.Interval = [TimeSpan]::FromMilliseconds(80)
+$pollTimer.Add_Tick({
+    $runner = $script:CurrentRunner
+    if ($null -eq $runner) {
+        $pollTimer.Stop()
+        return
+    }
+    foreach ($line in $runner.DrainLines()) {
+        $txtLog.AppendText("$line`r`n")
+        $txtLog.ScrollToEnd()
+    }
+    if ($runner.HasExited) {
+        $pollTimer.Stop()
+        foreach ($line in $runner.DrainLines()) {
+            $txtLog.AppendText("$line`r`n")
+            $txtLog.ScrollToEnd()
+        }
+        $wasCancelled = $runner.WasCancelled
+        $code = $runner.ExitCode
+        $runner.Dispose()
+        $script:CurrentRunner = $null
+
+        if ($wasCancelled) {
+            Append-Log "[ОТМЕНЕНО] Операция прервана пользователем."
+        } elseif ($code -eq 0) {
+            Append-Log "[ГОТОВО] Операция успешно завершена."
+        } else {
+            Append-Log "[ОШИБКА] Завершено с кодом $code. Подробности: $ManagerLogFile"
+        }
+        Set-BusyState -Busy $false
+        Refresh-TargetStatus
+    }
+})
+
 function Invoke-InstallerAsync {
     param(
         [string[]]$Arguments,
@@ -500,52 +687,23 @@ function Invoke-InstallerAsync {
     Set-BusyState -Busy $true
     Append-Log "=== $ActionLabel ==="
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "powershell.exe"
     $quotedArgs = @(
         "-NoProfile",
         "-ExecutionPolicy", "Bypass",
-        "-File", "`"$InstallerScript`""
+        "-File", "`"$InstallerScript`"",
+        "-LogFile", "`"$ManagerLogFile`""
     ) + $Arguments
-    $psi.Arguments = ($quotedArgs -join " ")
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    $proc.EnableRaisingEvents = $true
-
-    $onData = {
-        if ($null -ne $EventArgs.Data) {
-            Append-Log $EventArgs.Data
-        }
+    try {
+        $runner = New-Object AddonProcessRunner("powershell.exe", ($quotedArgs -join " "), $ManagerLogFile)
+        $script:CurrentRunner = $runner
+        $runner.Start()
+        $pollTimer.Start()
+    } catch {
+        Append-Log "[ОШИБКА] Не удалось запустить процесс: $($_.Exception.Message)"
+        $script:CurrentRunner = $null
+        Set-BusyState -Busy $false
     }
-    Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $onData | Out-Null
-    Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action $onData | Out-Null
-
-    $onExit = {
-        $exitCode = $Sender.ExitCode
-        $null = $window.Dispatcher.BeginInvoke([Action[int]]{
-            param($code)
-            if ($code -eq 0) {
-                Append-Log "[ГОТОВО] Операция успешно завершена."
-            } else {
-                Append-Log "[ОШИБКА] Завершено с кодом $code."
-            }
-            Set-BusyState -Busy $false
-            Refresh-TargetStatus
-        }, $exitCode)
-        $Sender.Dispose()
-    }
-    Register-ObjectEvent -InputObject $proc -EventName Exited -Action $onExit | Out-Null
-
-    [void]$proc.Start()
-    $proc.BeginOutputReadLine()
-    $proc.BeginErrorReadLine()
 }
 
 # Events
@@ -595,7 +753,7 @@ $btnVerify.Add_Click({
 $btnUninstall.Add_Click({
     $folder = $txtTarget.Text.Trim()
     $confirm = [System.Windows.MessageBox]::Show(
-        "Удалить все установленные аддоны из:`n$folder`n`nФайлы самого chaiNNer-C затронуты не будут.",
+        "Удалить все установленные аддоны из:`n$folder`n`nФайлы самого chaiNNer-C затронуты не будут (проверяется автоматически).",
         "Удаление аддонов",
         [System.Windows.MessageBoxButton]::YesNo,
         [System.Windows.MessageBoxImage]::Question
@@ -605,9 +763,31 @@ $btnUninstall.Add_Click({
     }
 })
 
+$btnCancel.Add_Click({
+    if ($null -ne $script:CurrentRunner) {
+        $script:CurrentRunner.Cancel()
+    }
+})
+
+$btnOpenLog.Add_Click({
+    if (-not (Test-Path -LiteralPath $ManagerLogFile -PathType Leaf)) {
+        Append-Log "Файл лога создан: $ManagerLogFile"
+    }
+    Start-Process notepad.exe "`"$ManagerLogFile`""
+})
+
 $btnReleases.Add_Click({
     if (-not [string]::IsNullOrWhiteSpace($RepoSlug)) {
         Start-Process "https://github.com/$RepoSlug/releases"
+    }
+})
+
+$window.Add_Closing({
+    $pollTimer.Stop()
+    if ($null -ne $script:CurrentRunner) {
+        $script:CurrentRunner.Cancel()
+        $script:CurrentRunner.Dispose()
+        $script:CurrentRunner = $null
     }
 })
 
@@ -617,7 +797,7 @@ if (-not [string]::IsNullOrWhiteSpace($initialTarget)) {
     $txtTarget.Text = $initialTarget
 }
 Refresh-TargetStatus
-$txtLog.AppendText("Менеджер готов. Выберите папку chaiNNer-C и нажмите «Установить / Обновить».`r`n")
+$txtLog.AppendText("Менеджер готов. Лог: $ManagerLogFile`r`n")
 
 if ($CheckOnly) {
     Write-Output "MANAGER_GUI_OK ready_addons=$($addonCheckboxes.Count) detected_target=$initialTarget"
