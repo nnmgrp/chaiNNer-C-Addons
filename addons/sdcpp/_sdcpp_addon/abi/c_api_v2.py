@@ -420,7 +420,7 @@ class CApiV2:
             self.lib.sd_tensor_free(tensor)  # type: ignore[attr-defined]
 
     def read_image_tensor(self, tensor: object) -> np.ndarray:
-        """Copy an RGB U8 ``[C, W, H]`` tensor into ``(H, W, 3)`` uint8."""
+        """Copy an RGB/RGBA U8 ``[C, W, H]`` tensor into ``(H, W, 3)`` uint8."""
 
         tensor_type = int(self.lib.sd_tensor_type(tensor))  # type: ignore[attr-defined]
         rank = int(self.lib.sd_tensor_rank(tensor))  # type: ignore[attr-defined]
@@ -434,10 +434,10 @@ class CApiV2:
         width = int(self.lib.sd_tensor_dim(tensor, 1))  # type: ignore[attr-defined]
         height = int(self.lib.sd_tensor_dim(tensor, 2))  # type: ignore[attr-defined]
         byte_size = int(self.lib.sd_tensor_byte_size(tensor))  # type: ignore[attr-defined]
-        if channels != 3 or width <= 0 or height <= 0:
+        if channels not in (3, 4) or width <= 0 or height <= 0:
             raise SdCppError(
                 SD_STATUS_TYPE_MISMATCH,
-                f"expected [3, W, H] with positive dims, got "
+                f"expected [3|4, W, H] with positive dims, got "
                 f"[{channels}, {width}, {height}]",
             )
         if byte_size != channels * width * height:
@@ -449,7 +449,8 @@ class CApiV2:
         if not pointer:
             raise SdCppError(SD_STATUS_INVALID_ARGUMENT, "sd_tensor_data returned NULL")
         raw = ctypes.string_at(pointer, byte_size)
-        return np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, channels))
+        return arr[:, :, :3].copy()
 
     # ---------------------------------------------------------------- contexts
 

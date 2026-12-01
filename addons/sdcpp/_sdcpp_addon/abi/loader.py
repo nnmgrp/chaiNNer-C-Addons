@@ -11,21 +11,25 @@ from sanic.log import logger
 
 from .c_api_v2 import (
     CApiV2,
+    LogCallback,
     SdCppAbiError,
     bind_v2,
     validate_v2_library,
 )
 
 DLL_NAME = "stable-diffusion.dll"
+GGML_DLL_NAME = "ggml.dll"
 ENV_VAR = "CHAINNER_SDCPP_DIR"
 
 _PACKAGE_BIN = Path(__file__).resolve().parents[1] / "bin"
 _PROJECT_BIN = Path(__file__).resolve().parents[2] / "bin"
 
-# Keep ``os.add_dll_directory`` handles alive for the whole process. Dropping them
-# lets Windows forget where ggml*.dll / cudart64_12.dll live (WinError 126).
+# Keep ``os.add_dll_directory`` handles and C callback objects alive for the
+# whole process. Dropping them causes WinError 126 or dangling C callbacks.
 _DLL_DIR_HANDLES: list[object] = []
 _REGISTERED_DLL_DIRS: set[str] = set()
+_LOADED_GGML_BACKEND_DIRS: set[str] = set()
+_LOG_CALLBACK_REF: LogCallback | None = None
 
 
 @dataclass(frozen=True)
@@ -132,10 +136,71 @@ def _load_library(path: Path) -> object:
     return ctypes.CDLL(str(path))
 
 
+def _load_ggml_backends(dll_dir: Path) -> None:
+    """Explicitly load dynamic ggml-* backend plugins from ``dll_dir``.
+
+    Official ``stable-diffusion.cpp`` releases are built with
+    ``GGML_BACKEND_DL=ON``. When loaded from ``python.exe``, ggml's default
+    ``ggml_backend_load_all()`` scans the executable directory (``python.exe``)
+    instead of ``stable-diffusion.dll``'s folder and finds zero devices unless
+    ``ggml_backend_load_all_from_path(dll_dir)`` is invoked.
+    """
+
+    key = str(dll_dir).lower()
+    if key in _LOADED_GGML_BACKEND_DIRS:
+        return
+    ggml_path = dll_dir / GGML_DLL_NAME
+    if not ggml_path.is_file():
+        return
+    try:
+        ggml = ctypes.CDLL(str(ggml_path))
+        load_fn = getattr(ggml, "ggml_backend_load_all_from_path", None)
+        if load_fn is None:
+            return
+        load_fn.argtypes = [ctypes.c_char_p]
+        load_fn.restype = None
+        load_fn(str(dll_dir).encode("utf-8"))
+        _LOADED_GGML_BACKEND_DIRS.add(key)
+        logger.info("Loaded dynamic ggml backends from %s", dll_dir)
+    except OSError as exc:
+        logger.warning("Failed to load dynamic ggml backends from %s: %s", dll_dir, exc)
+
+
+def _install_log_bridge(lib: object) -> None:
+    """Forward sd.cpp warning/error/info diagnostics into chaiNNer's logger."""
+
+    global _LOG_CALLBACK_REF
+    set_log = getattr(lib, "sd_set_log_callback", None)
+    if set_log is None:
+        return
+
+    def _on_sd_log(level: int, text: bytes | None, _user_data: object) -> None:
+        try:
+            msg = (text or b"").decode("utf-8", errors="replace").strip()
+            if not msg:
+                return
+            if level >= 4:
+                logger.error("[sd.cpp] %s", msg)
+            elif level == 3:
+                logger.warning("[sd.cpp] %s", msg)
+            elif level == 2:
+                logger.info("[sd.cpp] %s", msg)
+        except BaseException:
+            pass
+
+    _LOG_CALLBACK_REF = LogCallback(_on_sd_log)
+    try:
+        set_log(_LOG_CALLBACK_REF, None)
+    except BaseException:
+        pass
+
+
 def _bind(path: Path) -> object:
     lib = _load_library(path)
     validate_v2_library(lib)
     bind_v2(lib)
+    _load_ggml_backends(path.parent)
+    _install_log_bridge(lib)
     return lib
 
 

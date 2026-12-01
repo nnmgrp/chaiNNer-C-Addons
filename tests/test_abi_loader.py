@@ -143,3 +143,51 @@ def test_missing_set_tensors_raises_explicit_abi_error(
     assert api.has_set_tensors() is False
     with pytest.raises(SdCppAbiError, match="sd_opt_set_tensors"):
         api.set_tensors(1, "ref_images", [42])
+
+
+def test_load_ggml_backends_invokes_load_all_from_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    ggml_dll = tmp_path / "ggml.dll"
+    ggml_dll.write_bytes(b"stub")
+    called_paths: list[bytes] = []
+
+    def _fake_load(raw_path: bytes) -> None:
+        called_paths.append(raw_path)
+
+    fake_ggml = SimpleNamespace(ggml_backend_load_all_from_path=_fake_load)
+    monkeypatch.setattr(loader, "_LOADED_GGML_BACKEND_DIRS", set())
+    monkeypatch.setattr(loader.ctypes, "CDLL", lambda _p: fake_ggml)
+
+    loader._load_ggml_backends(tmp_path)
+    loader._load_ggml_backends(tmp_path)  # idempotent on repeated calls
+
+    assert called_paths == [str(tmp_path).encode("utf-8")]
+
+
+def test_read_image_tensor_accepts_rgba_and_strips_alpha(
+    ctypes_lib_factory: Callable[[list[str]], object],
+) -> None:
+    rgba = np.zeros((2, 3, 4), dtype=np.uint8)
+    rgba[:, :, 0] = 10
+    rgba[:, :, 1] = 20
+    rgba[:, :, 2] = 30
+    rgba[:, :, 3] = 255
+    buf = np.ascontiguousarray(rgba)
+
+    lib = ctypes_lib_factory(list(SIGNATURES))
+    lib.sd_tensor_type = lambda _t: 1  # SD_TENSOR_U8
+    lib.sd_tensor_rank = lambda _t: 3
+    dims = (4, 3, 2)
+    lib.sd_tensor_dim = lambda _t, axis: dims[axis]
+    lib.sd_tensor_byte_size = lambda _t: buf.nbytes
+    lib.sd_tensor_data = lambda _t: buf.ctypes.data
+
+    api = CApiV2(lib, bind=False)
+    out = api.read_image_tensor(1)
+    assert out.shape == (2, 3, 3)
+    assert np.all(out[:, :, 0] == 10)
+    assert np.all(out[:, :, 1] == 20)
+    assert np.all(out[:, :, 2] == 30)
