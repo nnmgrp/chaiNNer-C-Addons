@@ -1,10 +1,10 @@
 # chaiNNer-C-Addons
 
-<img width="738" height="626" alt="image" src="https://github.com/user-attachments/assets/b0bd70df-4e48-4e88-8315-628b292571da" />
-
 Модульный пакет аддонов для портативной сборки [Rift73/chaiNNer-C](https://github.com/Rift73/chaiNNer-C) (`v0.3.14+`).
 
 **Главный принцип:** ни один оригинальный файл `Rift73` (и бинарник `chainner_ext.pyd`) не редактируется и не перезаписывается. Пакет ставится рядом в `resources/src/_chainner_addons/` и подключается через тонкие загрузчики в `resources/src/packages/.../`. При выходе новой версии `Rift73` достаточно распаковать свежий `chaiNNer-C`, открыть менеджер и нажать **«Установить / Обновить»**.
+
+<img width="738" height="626" alt="image" src="https://github.com/user-attachments/assets/b0bd70df-4e48-4e88-8315-628b292571da" />
 
 ---
 
