@@ -533,28 +533,27 @@ function Invoke-SmokeTest {
         $st = $addon.smoke_test
         $hostPkg = [string]$st.host_package
         $epMod = [string]$st.entrypoint_module
-        $expectedJson = (@($st.expected_nodes) | ConvertTo-Json -Compress)
+        $expectedCsv = (@($st.expected_nodes) -join ",")
 
-        $pyCode = @"
-import importlib, json, sys
-from api import registry
-importlib.import_module('$hostPkg')
-importlib.import_module('$epMod')
-registry._refresh_nodes()
-expected = json.loads('$expectedJson')
-missing = [s for s in expected if s not in registry.nodes]
-if missing:
-    print('MISSING NODES:', missing)
-    sys.exit(2)
-print('SMOKE OK:', expected)
-"@
+        # Pass arguments via environment variables so Windows PowerShell 5.1
+        # never strips double quotes inside python -c strings.
+        $pyCode = "import importlib, os, sys; from api import registry; importlib.import_module(os.environ['CHAINNER_SMOKE_HOST']); importlib.import_module(os.environ['CHAINNER_SMOKE_EP']); registry._refresh_nodes(); expected = [x for x in os.environ['CHAINNER_SMOKE_EXPECTED'].split(',') if x]; missing = [s for s in expected if s not in registry.nodes]; print('MISSING NODES:', missing) if missing else print('SMOKE OK:', expected); sys.exit(2 if missing else 0)"
+
         $prevPythonPath = $env:PYTHONPATH
+        $prevUtf8 = $env:PYTHONUTF8
+        $prevIoEnc = $env:PYTHONIOENCODING
         try {
             if ([string]::IsNullOrWhiteSpace($prevPythonPath)) {
                 $env:PYTHONPATH = $SrcDir
             } else {
                 $env:PYTHONPATH = "$SrcDir;$prevPythonPath"
             }
+            $env:PYTHONUTF8 = "1"
+            $env:PYTHONIOENCODING = "utf-8"
+            $env:CHAINNER_SMOKE_HOST = $hostPkg
+            $env:CHAINNER_SMOKE_EP = $epMod
+            $env:CHAINNER_SMOKE_EXPECTED = $expectedCsv
+
             Write-LogLine "[SMOKE] Testing addon '$($addon.id)' with $PyExe..."
             $res = Invoke-NativeQuietStderr -Exe $PyExe -Arguments @("-c", $pyCode)
             foreach ($line in $res.Lines) {
@@ -566,6 +565,11 @@ print('SMOKE OK:', expected)
             }
         } finally {
             $env:PYTHONPATH = $prevPythonPath
+            $env:PYTHONUTF8 = $prevUtf8
+            $env:PYTHONIOENCODING = $prevIoEnc
+            Remove-Item Env:CHAINNER_SMOKE_HOST -ErrorAction SilentlyContinue
+            Remove-Item Env:CHAINNER_SMOKE_EP -ErrorAction SilentlyContinue
+            Remove-Item Env:CHAINNER_SMOKE_EXPECTED -ErrorAction SilentlyContinue
         }
     }
     return $allOk
