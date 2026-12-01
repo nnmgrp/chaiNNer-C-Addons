@@ -78,6 +78,8 @@ def test_load_model_defaults_to_directory_and_exposes_all_outputs() -> None:
         assert item.optional is True, f"{label} must be optional when hidden"
         assert item.enforce_(None) is None
 
+    assert not by_label["Manual Component Overrides"].default
+    assert "Shared Models / Encoders Dir (optional)" in by_label
     assert "MMProj / Vision Encoder (optional override)" in by_label
     assert [out.label for out in load_node.outputs] == [
         "Model",
@@ -98,8 +100,12 @@ def test_apply_lora_exposes_stacked_outputs() -> None:
 
 def test_process_output_scales_with_scale_input() -> None:
     process_node = registry.get_node("chainner:sdcpp:process_image")
+    by_label = {item.label: item for item in process_node.inputs}
 
     assert process_node.node_context is True
+    assert process_node.inputs[3].label == "Scale"
+    assert "Use Model Card Defaults" in by_label
+    assert not by_label["Use Model Card Defaults"].default
     assert process_node.outputs[0].channels == 3
     output_type = str(process_node.outputs[0].output_type)
     assert "Input0.width * Input3" in output_type

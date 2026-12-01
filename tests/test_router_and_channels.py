@@ -209,6 +209,8 @@ def test_qwen_image_2_1_folder_uses_llm_vision_and_ref_images(
         ModelSourceKind.MODEL_DIR,
         folder,
         None,
+        False,
+        None,
         None,
         None,
         None,
@@ -222,6 +224,8 @@ def test_qwen_image_2_1_folder_uses_llm_vision_and_ref_images(
     assert out_name == "Qwen-Image-2.1-SR"
     assert out_arch == "qwen_image_2_1"
     assert spec.is_bundle is False
+    assert spec.card_id == "qwen_image_2_1_sr_gguf"
+    assert spec.card_input_mode == "ref_images"
     assert choose_backend(spec, BackendMode.AUTO, has_sdcpp=True) == BackendMode.SDCPP
 
     spec = spec.with_lora(sr_lora)
@@ -249,3 +253,138 @@ def test_qwen_image_2_1_folder_uses_llm_vision_and_ref_images(
     assert fake_api.image_options["width"] == 96
     assert fake_api.image_options["height"] == 64
     assert fake_api.last_loras[-1][0][2] == str(sr_lora.path.resolve()).encode("utf-8")
+
+
+def test_kandinsky_subfolder_auto_lifts_without_manual_overrides(
+    tmp_path,
+    gguf_writer: Callable[..., object],
+) -> None:
+    bundle = tmp_path / "Kandinsky-ImageSR-2.0"
+    transformer = bundle / "transformer"
+    vae_dir = bundle / "vae"
+    transformer.mkdir(parents=True)
+    vae_dir.mkdir(parents=True)
+    (bundle / "model_index.json").write_text(
+        '{"_class_name": "KandinskyImageSRPipeline"}',
+        encoding="utf-8",
+    )
+    (transformer / "config.json").write_text("{}", encoding="utf-8")
+    (vae_dir / "config.json").write_text("{}", encoding="utf-8")
+    (vae_dir / "diffusion_pytorch_model.safetensors").write_bytes(b"vae")
+    gguf_writer(
+        bundle / "Kandinsky-ImageSR-2.0-x1-Q8_0.gguf",
+        architecture="kandinsky-imagesr",
+    )
+
+    # User points Model Directory at `transformer/` with Manual Component Overrides OFF.
+    spec, out_dir, out_name, out_arch = load_model_node(
+        ModelSourceKind.MODEL_DIR,
+        transformer,
+        None,
+        False,
+        None,
+        None,
+        None,
+        None,
+        None,
+        True,
+        True,
+        False,
+        True,
+    )
+    assert out_dir == bundle
+    assert out_name == "Kandinsky-ImageSR-2.0"
+    assert spec.is_bundle is True
+    assert spec.bundle_dir == bundle
+    assert spec.card_id == "kandinsky_imagesr_2_0_gguf"
+    assert spec.card_input_mode == "prompt_free"
+    assert "kandinsky" in out_arch.lower()
+    assert choose_backend(spec, BackendMode.AUTO, has_sdcpp=True) == BackendMode.PYTORCH
+
+
+def test_shared_encoders_dir_and_card_defaults_in_process_node(
+    tmp_path,
+    gguf_writer: Callable[..., object],
+    monkeypatch: pytest.MonkeyPatch,
+    fake_context: object,
+) -> None:
+    from _sdcpp_addon.core.types import SdSampler
+    from _sdcpp_addon.nodes import process_image as process_mod
+    from nodes.utils.seed import Seed
+
+    model_dir = tmp_path / "Qwen-Image-2.1-SR"
+    model_dir.mkdir()
+    dit = gguf_writer(
+        model_dir / "qwen-image-2.1-Q4_K_M.gguf",
+        architecture="qwen_image_2_1",
+    )
+
+    shared = tmp_path / "shared_models"
+    (shared / "vae").mkdir(parents=True)
+    (shared / "llm").mkdir(parents=True)
+    (shared / "mmproj").mkdir(parents=True)
+    vae = shared / "vae" / "qwen_image_2.1_vae_bf16.safetensors"
+    vae.write_bytes(b"vae")
+    llm = gguf_writer(
+        shared / "llm" / "Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf",
+        architecture="qwen3vl",
+    )
+    mmproj = gguf_writer(
+        shared / "mmproj" / "mmproj-F16.gguf",
+        architecture="clip",
+    )
+
+    spec, _, _, _ = load_model_node(
+        ModelSourceKind.MODEL_DIR,
+        model_dir,
+        None,
+        True,
+        shared,
+        None,
+        None,
+        None,
+        None,
+        True,
+        True,
+        False,
+        True,
+    )
+    assert spec.model_path == dit.resolve()
+    assert spec.vae_path == vae
+    assert spec.t5_path == llm
+    assert spec.mmproj_path == mmproj
+    assert spec.card_id == "qwen_image_2_1_sr_gguf"
+    assert spec.card_steps is not None
+    assert spec.card_cfg is not None
+
+    captured: list[GenerationParams] = []
+
+    def _fake_run_sdcpp(_ctx, _model, img, params):
+        captured.append(params)
+        return img
+
+    monkeypatch.setattr(process_mod, "has_sdcpp_v2", lambda: True)
+    monkeypatch.setattr(process_mod, "run_sdcpp", _fake_run_sdcpp)
+
+    img = np.zeros((16, 16, 3), dtype=np.float32)
+    process_mod.process_image_node(
+        fake_context,
+        img,
+        spec,
+        BackendMode.AUTO,
+        1,
+        4,
+        True,  # use_card_defaults
+        "",
+        "",
+        99,  # overridden by card_steps
+        15.0,  # overridden by card_cfg
+        0.9,
+        ImageInputMode.AUTO,
+        SdSampler.HEUN,
+        Seed(42),
+        0,
+    )
+    assert len(captured) == 1
+    assert captured[0].steps == spec.card_steps
+    assert captured[0].cfg_scale == pytest.approx(spec.card_cfg)

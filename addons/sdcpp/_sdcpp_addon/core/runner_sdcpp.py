@@ -230,6 +230,11 @@ def _resolve_image_input_mode(
 ) -> ImageInputMode:
     if params.input_mode != ImageInputMode.AUTO:
         return params.input_mode
+    card_mode = (model.card_input_mode or "").lower()
+    if card_mode in ("ref_images", "ref_image"):
+        return ImageInputMode.REF_IMAGE
+    if card_mode == "init_image":
+        return ImageInputMode.INIT_IMAGE
     architecture = (model.architecture or "").lower()
     if architecture in _REF_IMAGE_ARCHES:
         return ImageInputMode.REF_IMAGE

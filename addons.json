@@ -4,6 +4,18 @@
   "repository": "nnmgrp/chaiNNer-C-Addons",
   "target_min_version": "0.3.14",
   "addons_namespace": "_chainner_addons",
+  "shared_libs": [
+    {
+      "id": "spandrel_diff",
+      "repo": "nnmgrp/LazySD-Models",
+      "branch": "main",
+      "package_src_subpath": "src/spandrel_diff",
+      "cards_subpath": "models",
+      "bundled_dir": "vendor/spandrel_diff",
+      "local_sibling_dir": "../LazySD-Models",
+      "target_subpackage": "spandrel_diff"
+    }
+  ],
   "addons": [
     {
       "id": "sdcpp",
@@ -11,7 +23,7 @@
       "status": "ready",
       "enabled_by_default": true,
       "title": "SD.cpp (C API v2) + PyTorch Kandinsky + LoRA + Qwen-Image-2.1",
-      "description": "Генеративный апскейл и реставрация: выбор папки модели, стек LoRA (включая Qwen-Image-2.1-SR), авто-переключение SD.cpp / PyTorch.",
+      "description": "Автопоиск моделей через spandrel_diff (карточки LazySD-Models), стек LoRA (включая Qwen-Image-2.1-SR), авто-переключение SD.cpp / PyTorch.",
       "source_dir": "addons/sdcpp/_sdcpp_addon",
       "target_subpackage": "sdcpp",
       "bin_dir": "addons/sdcpp/bin",

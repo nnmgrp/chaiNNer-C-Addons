@@ -21,6 +21,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Checkout LazySD-Models (spandrel_diff)
+        uses: actions/checkout@v4
+        with:
+          repository: nnmgrp/LazySD-Models
+          ref: main
+          path: _vendor_lazysd_models
+
       - name: Validate PowerShell scripts
         shell: pwsh
         run: |
@@ -56,6 +63,10 @@ jobs:
           )) {
             Copy-Item -Path $item -Destination (Join-Path $stage $item) -Recurse -Force
           }
+          $vendorDst = Join-Path $stage "vendor\spandrel_diff"
+          New-Item -ItemType Directory -Force -Path $vendorDst | Out-Null
+          Copy-Item -Path "_vendor_lazysd_models\src\spandrel_diff\*" -Destination $vendorDst -Recurse -Force
+          Copy-Item -Path "_vendor_lazysd_models\models" -Destination (Join-Path $vendorDst "models") -Recurse -Force
           $zipPath = Join-Path $env:RUNNER_TEMP "chaiNNer-C-Addons-$ver.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
           echo "ZIP_PATH=$zipPath" >> $env:GITHUB_ENV

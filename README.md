@@ -42,10 +42,12 @@
 ### Ноды (категория `SD.cpp` внутри `chaiNNer_pytorch`)
 
 1. **`Load Generative Model (SD.cpp / PyTorch)`** (`chainner:sdcpp:load_model`)
-   - **Режим по умолчанию — `Model Directory (GGUF / Bundle)`** (как у Kandinsky):
-     - Папка с `model_index.json` → Diffusers/Kandinsky-бандл (маршрутизация на `PyTorch`).
-     - Папка с `.gguf` / `.safetensors` / `.ckpt` → автоматический поиск основной модели (`general.architecture` из заголовка GGUF без загрузки весов) и вспомогательных компонентов в папке: `VAE`, `CLIP-L`, `T5 / LLM`, `MMProj / Vision Encoder`. Файлы с `lora` в имени/папке `loras/` пропускаются при поиске базы, чтобы подключать их через `Apply LoRA`.
-     - Любой компонент можно явно переопределить опциональными входами.
+   - **Умный автопоиск через [`spandrel_diff` (nnmgrp/LazySD-Models)](https://github.com/nnmgrp/LazySD-Models)** — достаточно указать папку модели (`Model Directory`):
+     - Автоматически поднимается к корню модели, если случайно выбрана подпапка `transformer/` или `vae/` (как у Kandinsky ImageSR).
+     - Сопоставляет папку/GGUF с карточкой модели из `LazySD-Models` (поддерживаются `Kandinsky ImageSR 2.0`, `Qwen-Image-2.1` / `Qwen-Image-2.1-SR`, `SeedVR2`, `FLUX`, `SDXL`, `SD3` и др.).
+     - Автоматически находит `VAE`, `CLIP-L`, `T5 / LLM`, `MMProj` рядом с моделью или в общих папках энкодеров (`Shared Models / Encoders Dir`, переменная окружения `SPANDREL_DIFF_SHARED_DIRS` / `CHAINNER_SDCPP_SHARED_DIR`, а также `models/` у `LazySD-UI`).
+     - По умолчанию поля ручного переопределения скрыты для компактного вида ноды — включите галочку **`Manual Component Overrides`**, если нужно вручную подменить компонент или задать общую папку энкодеров.
+     - Файлы с `lora` в имени/папке `loras/` пропускаются при поиске базы, чтобы подключать их через `Apply LoRA`.
    - Также доступен режим `Single File`.
    - **Выходы:** `Model` (`DiffusionModel`), `Directory`, `Name`, `Architecture`.
 2. **`Apply LoRA (SD.cpp)`** (`chainner:sdcpp:apply_lora`)
@@ -54,7 +56,8 @@
    - **Выходы:** `Model`, `Directory`, `Name` (прокидываются дальше по цепи).
 3. **`Process Image (SD.cpp / PyTorch)`** (`chainner:sdcpp:process_image`)
    - Переключатель `Backend`: `Auto` / `SD.cpp (C API v2)` / `PyTorch`. Если `stable-diffusion.dll` (C API v2) отсутствует или обнаружена старая v1-DLL, пункт `SD.cpp` скрывается.
-   - `Image Input Mode (SD.cpp)`: `Auto` (для `qwen_image` / `qwen_image_2_1` подаёт исходник через `ref_images` + `sd_opt_set_tensors`, для остальных — через `init_image`), `Init Image (img2img)`, `Ref Image (Qwen-Image / Edit / SR)`.
+   - Галочка **`Use Model Card Defaults`** — подставляет рекомендованные параметры генерации (`steps`, `cfg`, `sampler`, `denoise`, `creativity`) из карточки модели `LazySD-Models`.
+   - `Image Input Mode (SD.cpp)`: `Auto` (учитывает `input_mode` из карточки модели: для `qwen_image` / `qwen_image_2_1` подаёт исходник через `ref_images` + `sd_opt_set_tensors`, для остальных — через `init_image`), `Init Image (img2img)`, `Ref Image (Qwen-Image / Edit / SR)`.
    - `Prompt` и `Negative Prompt` допускают пустую строку (отдельная нода промптов не требуется).
    - Тайлинг с перекрытием и окном Ханна (`Tile Size = 0` — кадр целиком), отмена и прогресс.
 

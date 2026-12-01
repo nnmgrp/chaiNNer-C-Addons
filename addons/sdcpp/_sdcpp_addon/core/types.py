@@ -96,6 +96,14 @@ class DiffusionModelSpec:
     offload_params_to_cpu: bool = False
     keep_clip_on_cpu: bool = True
     loras: tuple[LoraSpec, ...] = ()
+    card_id: str | None = None
+    card_steps: int | None = None
+    card_cfg: float | None = None
+    card_sampler: str | None = None
+    card_denoise_strength: float | None = None
+    card_creativity: int | None = None
+    card_input_mode: str | None = None
+    missing_components: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "model_path", Path(self.model_path))
@@ -111,6 +119,7 @@ class DiffusionModelSpec:
             if value is not None:
                 object.__setattr__(self, name, Path(value))
         object.__setattr__(self, "loras", tuple(self.loras))
+        object.__setattr__(self, "missing_components", tuple(self.missing_components))
 
     @property
     def is_bundle(self) -> bool:

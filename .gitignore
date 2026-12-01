@@ -15,3 +15,6 @@ addons/sdcpp/bin/*.dll
 addons/sdcpp/bin/*.so
 addons/sdcpp/bin/*.dylib
 !addons/sdcpp/bin/.gitkeep
+
+# Vendored shared libraries bundled only in release zips.
+vendor/

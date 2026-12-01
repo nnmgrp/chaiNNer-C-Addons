@@ -509,6 +509,111 @@ function Download-AddonBinaryAsset {
     }
 }
 
+function Install-SharedLibraries {
+    param(
+        [string]$NamespaceRoot,
+        [System.Collections.Generic.List[string]]$TrackedPaths
+    )
+
+    if (-not $PackManifest.PSObject.Properties["shared_libs"] -or $null -eq $PackManifest.shared_libs) {
+        return
+    }
+
+    foreach ($lib in @($PackManifest.shared_libs)) {
+        $libId = [string]$lib.id
+        $targetSub = [string]$lib.target_subpackage
+        $dstDir = Join-Path $NamespaceRoot $targetSub
+        $relTracked = Join-Path $Namespace $targetSub
+
+        $bundledDir = if ($lib.PSObject.Properties["bundled_dir"] -and -not [string]::IsNullOrWhiteSpace([string]$lib.bundled_dir)) {
+            Join-Path $RepoRoot ([string]$lib.bundled_dir)
+        } else { "" }
+
+        $siblingRoot = if ($lib.PSObject.Properties["local_sibling_dir"] -and -not [string]::IsNullOrWhiteSpace([string]$lib.local_sibling_dir)) {
+            [System.IO.Path]::GetFullPath((Join-Path $RepoRoot ([string]$lib.local_sibling_dir)))
+        } else { "" }
+
+        $pkgSub = [string]$lib.package_src_subpath
+        $cardsSub = [string]$lib.cards_subpath
+        $siblingPkg = if (-not [string]::IsNullOrWhiteSpace($siblingRoot)) { Join-Path $siblingRoot $pkgSub } else { "" }
+        $siblingCards = if (-not [string]::IsNullOrWhiteSpace($siblingRoot) -and -not [string]::IsNullOrWhiteSpace($cardsSub)) { Join-Path $siblingRoot $cardsSub } else { "" }
+
+        # 1. Vendored inside release zip (vendor/spandrel_diff)
+        if (-not [string]::IsNullOrWhiteSpace($bundledDir) -and (Test-Path -LiteralPath (Join-Path $bundledDir "__init__.py") -PathType Leaf)) {
+            if ($DryRun) {
+                Write-LogLine "[DRY-RUN] Shared lib '$libId' (bundled): $bundledDir -> $dstDir"
+            } else {
+                Copy-CleanPythonTree -SourceDir $bundledDir -DestDir $dstDir
+                Write-LogLine "[SHARED-LIB] Installed '$libId' from bundled vendor -> $dstDir"
+            }
+            $TrackedPaths.Add($relTracked)
+            continue
+        }
+
+        # 2. Local sibling checkout (../LazySD-Models)
+        if (-not [string]::IsNullOrWhiteSpace($siblingPkg) -and (Test-Path -LiteralPath (Join-Path $siblingPkg "__init__.py") -PathType Leaf)) {
+            if ($DryRun) {
+                Write-LogLine "[DRY-RUN] Shared lib '$libId' (sibling): $siblingPkg + $siblingCards -> $dstDir"
+            } else {
+                Copy-CleanPythonTree -SourceDir $siblingPkg -DestDir $dstDir
+                if (-not [string]::IsNullOrWhiteSpace($siblingCards) -and (Test-Path -LiteralPath $siblingCards -PathType Container)) {
+                    Copy-CleanPythonTree -SourceDir $siblingCards -DestDir (Join-Path $dstDir "models")
+                }
+                Write-LogLine "[SHARED-LIB] Installed '$libId' from local repo ($siblingRoot) -> $dstDir"
+            }
+            $TrackedPaths.Add($relTracked)
+            continue
+        }
+
+        # 3. Download archive zip from GitHub (no git required for end users)
+        $repo = [string]$lib.repo
+        $branch = if ($lib.PSObject.Properties["branch"] -and -not [string]::IsNullOrWhiteSpace([string]$lib.branch)) { [string]$lib.branch } else { "main" }
+        $zipUrl = "https://github.com/$repo/archive/refs/heads/$branch.zip"
+        if ($DryRun) {
+            Write-LogLine "[DRY-RUN] Shared lib '$libId' (GitHub archive): $zipUrl -> $dstDir"
+            $TrackedPaths.Add($relTracked)
+            continue
+        }
+
+        $tempId = [Guid]::NewGuid().ToString("N")
+        $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) "chainner-lib-$libId-$tempId.zip"
+        $tempExtract = Join-Path ([System.IO.Path]::GetTempPath()) "chainner-lib-$libId-$tempId"
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $headers = @{ "User-Agent" = "chaiNNer-C-Addons-Installer" }
+            Write-LogLine "[SHARED-LIB] Downloading '$libId' from $zipUrl..."
+            Invoke-WebRequest -Uri $zipUrl -OutFile $tempZip -Headers $headers -UseBasicParsing -TimeoutSec 60
+            Expand-Archive -LiteralPath $tempZip -DestinationPath $tempExtract -Force
+            $extractedRoot = Get-ChildItem -LiteralPath $tempExtract -Directory | Select-Object -First 1
+            if ($null -eq $extractedRoot) {
+                throw "Archive contained no root directory."
+            }
+            $extractedPkg = Join-Path $extractedRoot.FullName $pkgSub
+            if (-not (Test-Path -LiteralPath (Join-Path $extractedPkg "__init__.py") -PathType Leaf)) {
+                throw "Package subpath '$pkgSub' not found inside downloaded archive."
+            }
+            Copy-CleanPythonTree -SourceDir $extractedPkg -DestDir $dstDir
+            if (-not [string]::IsNullOrWhiteSpace($cardsSub)) {
+                $extractedCards = Join-Path $extractedRoot.FullName $cardsSub
+                if (Test-Path -LiteralPath $extractedCards -PathType Container) {
+                    Copy-CleanPythonTree -SourceDir $extractedCards -DestDir (Join-Path $dstDir "models")
+                }
+            }
+            Write-LogLine "[SHARED-LIB] Installed '$libId' from GitHub ($repo@$branch) -> $dstDir"
+            $TrackedPaths.Add($relTracked)
+        } catch {
+            Write-LogLine "[WARN] Could not install shared library '$libId' ($($_.Exception.Message)). Addon will fall back to local GGUF probe."
+        } finally {
+            if (Test-Path -LiteralPath $tempZip) {
+                Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $tempExtract) {
+                Remove-Item -LiteralPath $tempExtract -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
 function Invoke-SmokeTest {
     param(
         [string]$SrcDir,
@@ -537,7 +642,7 @@ function Invoke-SmokeTest {
 
         # Pass arguments via environment variables so Windows PowerShell 5.1
         # never strips double quotes inside python -c strings.
-        $pyCode = "import importlib, os, sys; from api import registry; importlib.import_module(os.environ['CHAINNER_SMOKE_HOST']); importlib.import_module(os.environ['CHAINNER_SMOKE_EP']); registry._refresh_nodes(); expected = [x for x in os.environ['CHAINNER_SMOKE_EXPECTED'].split(',') if x]; missing = [s for s in expected if s not in registry.nodes]; print('MISSING NODES:', missing) if missing else print('SMOKE OK:', expected); sys.exit(2 if missing else 0)"
+        $pyCode = "import importlib, os, sys; from api import registry; importlib.import_module(os.environ['CHAINNER_SMOKE_HOST']); importlib.import_module(os.environ['CHAINNER_SMOKE_EP']); registry._refresh_nodes(); expected = [x for x in os.environ['CHAINNER_SMOKE_EXPECTED'].split(',') if x]; missing = [s for s in expected if s not in registry.nodes]; sd_init = os.path.join(os.environ['CHAINNER_SMOKE_SRC'], '_chainner_addons', 'spandrel_diff', '__init__.py'); sd_cards = len(importlib.import_module('_chainner_addons.spandrel_diff').load_registry().cards) if os.path.isfile(sd_init) else -1; print('SPANDREL_DIFF OK:', sd_cards, 'cards') if sd_cards >= 0 else None; print('MISSING NODES:', missing) if missing else print('SMOKE OK:', expected); sys.exit(2 if (missing or sd_cards == 0) else 0)"
 
         $prevPythonPath = $env:PYTHONPATH
         $prevUtf8 = $env:PYTHONUTF8
@@ -550,6 +655,7 @@ function Invoke-SmokeTest {
             }
             $env:PYTHONUTF8 = "1"
             $env:PYTHONIOENCODING = "utf-8"
+            $env:CHAINNER_SMOKE_SRC = $SrcDir
             $env:CHAINNER_SMOKE_HOST = $hostPkg
             $env:CHAINNER_SMOKE_EP = $epMod
             $env:CHAINNER_SMOKE_EXPECTED = $expectedCsv
@@ -567,6 +673,7 @@ function Invoke-SmokeTest {
             $env:PYTHONPATH = $prevPythonPath
             $env:PYTHONUTF8 = $prevUtf8
             $env:PYTHONIOENCODING = $prevIoEnc
+            Remove-Item Env:CHAINNER_SMOKE_SRC -ErrorAction SilentlyContinue
             Remove-Item Env:CHAINNER_SMOKE_HOST -ErrorAction SilentlyContinue
             Remove-Item Env:CHAINNER_SMOKE_EP -ErrorAction SilentlyContinue
             Remove-Item Env:CHAINNER_SMOKE_EXPECTED -ErrorAction SilentlyContinue
@@ -728,6 +835,8 @@ if (-not $DryRun) {
 } else {
     Write-LogLine "[DRY-RUN] Ensure namespace dir: $NamespaceDir"
 }
+
+Install-SharedLibraries -NamespaceRoot $NamespaceDir -TrackedPaths $InstalledPaths
 
 foreach ($addon in $Selected) {
     $addonId = [string]$addon.id

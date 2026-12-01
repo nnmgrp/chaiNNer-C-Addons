@@ -59,14 +59,21 @@ def test_installer_copy_install_and_clean_uninstall(tmp_path: Path) -> None:
     # Upstream file untouched.
     assert sentinel.read_text(encoding="utf-8") == before_text
 
-    # Addon namespace, entrypoint and manifest exist.
+    # Addon namespace, shared spandrel_diff library, entrypoint and manifest exist.
     entrypoint = src / "packages" / "chaiNNer_pytorch" / "sdcpp_addon.py"
     manifest_file = src / "_chainner_addons" / "installed_manifest.json"
+    spandrel_pkg = src / "_chainner_addons" / "spandrel_diff"
     assert entrypoint.is_file()
     assert (src / "_chainner_addons" / "sdcpp" / "nodes" / "load_model.py").is_file()
+    assert (spandrel_pkg / "__init__.py").is_file()
+    assert (spandrel_pkg / "models" / "kandinsky_imagesr_2_0_gguf.json").is_file()
     assert manifest_file.is_file()
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     assert manifest["installed_ids"] == ["sdcpp"]
+    assert any(
+        p.replace("/", "\\").lower() == "_chainner_addons\\spandrel_diff"
+        for p in manifest["installed_paths"]
+    )
 
     # Real import through the installed drop-in entrypoint in a fresh subprocess.
     chainner_src = next(
@@ -81,7 +88,10 @@ def test_installer_copy_install_and_clean_uninstall(tmp_path: Path) -> None:
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join([chainner_src, str(src)])
         script = (
-            "import importlib.util; "
+            "import importlib.util, sys; "
+            f"sys.path.insert(0, {str(src / '_chainner_addons')!r}); "
+            "import spandrel_diff as sd; "
+            "assert len(sd.load_registry().cards) >= 26; "
             "import packages.chaiNNer_pytorch as p; "
             "spec = importlib.util.spec_from_file_location("
             f"'sdcpp_addon', {str(entrypoint)!r}); "

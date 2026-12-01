@@ -6,6 +6,7 @@ import numpy as np
 from api import NodeContext
 from nodes.groups import seed_group
 from nodes.properties.inputs import (
+    BoolInput,
     EnumInput,
     ImageInput,
     NumberInput,
@@ -85,6 +86,7 @@ def make_backend_input() -> EnumInput:
             unit="x",
         ),
         NumberInput("Creativity (PyTorch SR)", min=0, max=8, default=4),
+        BoolInput("Use Model Card Defaults", default=False),
         TextInput("Prompt", multiline=True, default="", allow_empty_string=True),
         TextInput(
             "Negative Prompt",
@@ -148,6 +150,7 @@ def process_image_node(
     backend: BackendMode,
     scale: int,
     creativity: int,
+    use_card_defaults: bool,
     prompt: str,
     negative_prompt: str,
     steps: int,
@@ -168,16 +171,36 @@ def process_image_node(
         probe=probe_error(),
     )
 
+    eff_steps = int(steps)
+    eff_cfg = float(cfg_scale)
+    eff_strength = float(denoise_strength)
+    eff_creativity = int(creativity)
+    eff_sampler = SdSampler(sampler)
+    if use_card_defaults:
+        if model.card_steps is not None:
+            eff_steps = int(model.card_steps)
+        if model.card_cfg is not None:
+            eff_cfg = float(model.card_cfg)
+        if model.card_denoise_strength is not None:
+            eff_strength = float(model.card_denoise_strength)
+        if model.card_creativity is not None:
+            eff_creativity = int(model.card_creativity)
+        if model.card_sampler:
+            try:
+                eff_sampler = SdSampler(model.card_sampler)
+            except ValueError:
+                pass
+
     seed_value = seed.value
     params = GenerationParams(
         scale=int(scale),
-        creativity=int(creativity),
+        creativity=eff_creativity,
         prompt=prompt,
         negative_prompt=negative_prompt,
-        steps=int(steps),
-        cfg_scale=float(cfg_scale),
-        denoise_strength=float(denoise_strength),
-        sampler=SdSampler(sampler),
+        steps=eff_steps,
+        cfg_scale=eff_cfg,
+        denoise_strength=eff_strength,
+        sampler=eff_sampler,
         seed=int(seed_value),
         tile_size=int(tile_size),
         input_mode=ImageInputMode(input_mode),
