@@ -17,7 +17,27 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+# Enable crisp DPI rendering and flicker-free scrolling on WinForms.
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public static class AddonUiNative {
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
+}
+
+public class BufferedFlowPanel : FlowLayoutPanel {
+    public BufferedFlowPanel() {
+        this.DoubleBuffered = true;
+        this.ResizeRedraw = true;
+    }
+}
+"@
+
 try {
+    [void][AddonUiNative]::SetProcessDPIAware()
     [System.Windows.Forms.Application]::EnableVisualStyles()
 } catch {
 }
@@ -122,172 +142,289 @@ function Get-TargetStatus {
 $fontRegular = New-Object System.Drawing.Font("Segoe UI", 9.5)
 $fontBold = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
 $fontTitle = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
+$fontSmall = New-Object System.Drawing.Font("Segoe UI", 8.75)
 $fontMono = New-Object System.Drawing.Font("Consolas", 9)
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "chaiNNer-C Addons Manager"
-$form.Size = New-Object System.Drawing.Size(760, 640)
-$form.MinimumSize = New-Object System.Drawing.Size(680, 560)
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
+$form.Size = New-Object System.Drawing.Size(820, 720)
+$form.MinimumSize = New-Object System.Drawing.Size(700, 620)
 $form.StartPosition = "CenterScreen"
 $form.Font = $fontRegular
+$form.Padding = New-Object System.Windows.Forms.Padding(12)
 
-# Header
+$rootLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$rootLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rootLayout.ColumnCount = 1
+$rootLayout.RowCount = 6
+[void]$rootLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 58)))
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 42)))
+$form.Controls.Add($rootLayout)
+
+# Row 0: Header
+$headerPanel = New-Object System.Windows.Forms.FlowLayoutPanel
+$headerPanel.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
+$headerPanel.WrapContents = $false
+$headerPanel.AutoSize = $true
+$headerPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
+$headerPanel.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 6)
+
 $lblTitle = New-Object System.Windows.Forms.Label
 $lblTitle.Text = "chaiNNer-C Addons Manager (для Rift73 v0.3.14+)"
 $lblTitle.Font = $fontTitle
-$lblTitle.Location = New-Object System.Drawing.Point(16, 12)
 $lblTitle.AutoSize = $true
-$form.Controls.Add($lblTitle)
+$headerPanel.Controls.Add($lblTitle)
 
 $lblSub = New-Object System.Windows.Forms.Label
 $lblSub.Text = "Аддитивная установка поверх портативной сборки — оригинальные файлы chaiNNer-C не изменяются."
 $lblSub.ForeColor = [System.Drawing.Color]::DimGray
-$lblSub.Location = New-Object System.Drawing.Point(16, 38)
 $lblSub.AutoSize = $true
-$form.Controls.Add($lblSub)
+$lblSub.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
+$headerPanel.Controls.Add($lblSub)
 
-# Target folder picker
+$rootLayout.Controls.Add($headerPanel, 0, 0)
+
+# Row 1: Target folder picker
 $grpTarget = New-Object System.Windows.Forms.GroupBox
 $grpTarget.Text = "1. Папка с chaiNNer-C (портативная сборка Rift73)"
-$grpTarget.Location = New-Object System.Drawing.Point(16, 66)
-$grpTarget.Size = New-Object System.Drawing.Size(712, 84)
-$grpTarget.Anchor = "Top, Left, Right"
-$form.Controls.Add($grpTarget)
+$grpTarget.Dock = [System.Windows.Forms.DockStyle]::Fill
+$grpTarget.AutoSize = $true
+$grpTarget.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 8)
+$grpTarget.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+
+$targetGrid = New-Object System.Windows.Forms.TableLayoutPanel
+$targetGrid.Dock = [System.Windows.Forms.DockStyle]::Fill
+$targetGrid.AutoSize = $true
+$targetGrid.ColumnCount = 2
+$targetGrid.RowCount = 2
+[void]$targetGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$targetGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$targetGrid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$targetGrid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
 $txtTarget = New-Object System.Windows.Forms.TextBox
-$txtTarget.Location = New-Object System.Drawing.Point(12, 24)
-$txtTarget.Size = New-Object System.Drawing.Size(580, 24)
-$txtTarget.Anchor = "Top, Left, Right"
-$grpTarget.Controls.Add($txtTarget)
+$txtTarget.Dock = [System.Windows.Forms.DockStyle]::Fill
+$txtTarget.Margin = New-Object System.Windows.Forms.Padding(0, 4, 8, 4)
+$targetGrid.Controls.Add($txtTarget, 0, 0)
 
 $btnBrowse = New-Object System.Windows.Forms.Button
 $btnBrowse.Text = "Обзор..."
-$btnBrowse.Location = New-Object System.Drawing.Point(600, 22)
-$btnBrowse.Size = New-Object System.Drawing.Size(100, 28)
-$btnBrowse.Anchor = "Top, Right"
-$grpTarget.Controls.Add($btnBrowse)
+$btnBrowse.AutoSize = $true
+$btnBrowse.MinimumSize = New-Object System.Drawing.Size(96, 28)
+$btnBrowse.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 4)
+$targetGrid.Controls.Add($btnBrowse, 1, 0)
 
 $lblTargetStatus = New-Object System.Windows.Forms.Label
-$lblTargetStatus.Location = New-Object System.Drawing.Point(12, 54)
-$lblTargetStatus.Size = New-Object System.Drawing.Size(688, 22)
-$lblTargetStatus.Anchor = "Top, Left, Right"
-$grpTarget.Controls.Add($lblTargetStatus)
+$lblTargetStatus.AutoSize = $true
+$lblTargetStatus.Dock = [System.Windows.Forms.DockStyle]::Fill
+$lblTargetStatus.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
+$targetGrid.Controls.Add($lblTargetStatus, 0, 1)
+$targetGrid.SetColumnSpan($lblTargetStatus, 2)
 
-# Addons checklist
+$grpTarget.Controls.Add($targetGrid)
+$rootLayout.Controls.Add($grpTarget, 0, 1)
+
+# Row 2: Addons checklist (DPI-safe FlowLayoutPanel with auto-sized cards)
 $grpAddons = New-Object System.Windows.Forms.GroupBox
 $grpAddons.Text = "2. Выберите аддоны (из addons.json)"
-$grpAddons.Location = New-Object System.Drawing.Point(16, 158)
-$grpAddons.Size = New-Object System.Drawing.Size(712, 182)
-$grpAddons.Anchor = "Top, Left, Right"
-$form.Controls.Add($grpAddons)
+$grpAddons.Dock = [System.Windows.Forms.DockStyle]::Fill
+$grpAddons.Padding = New-Object System.Windows.Forms.Padding(8, 8, 8, 8)
+$grpAddons.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
 
-$pnlAddons = New-Object System.Windows.Forms.Panel
-$pnlAddons.Location = New-Object System.Drawing.Point(10, 22)
-$pnlAddons.Size = New-Object System.Drawing.Size(692, 150)
+$pnlAddons = New-Object BufferedFlowPanel
+$pnlAddons.Dock = [System.Windows.Forms.DockStyle]::Fill
+$pnlAddons.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
+$pnlAddons.WrapContents = $false
 $pnlAddons.AutoScroll = $true
-$pnlAddons.Anchor = "Top, Left, Right, Bottom"
+$pnlAddons.Padding = New-Object System.Windows.Forms.Padding(4, 4, 4, 4)
+$pnlAddons.BackColor = [System.Drawing.SystemColors]::Window
 $grpAddons.Controls.Add($pnlAddons)
 
 $addonCheckboxes = @{}
 $addonStatusLabels = @{}
-$yPos = 4
+$addonCards = New-Object System.Collections.Generic.List[object]
+
 foreach ($addon in @($PackManifest.addons)) {
     $id = [string]$addon.id
     $isReady = ([string]$addon.status -eq "ready")
 
+    $card = New-Object System.Windows.Forms.TableLayoutPanel
+    $card.ColumnCount = 2
+    $card.RowCount = 2
+    $card.AutoSize = $true
+    $card.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $card.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 8)
+    $card.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+    $card.BackColor = if ($isReady) { [System.Drawing.Color]::FromArgb(245, 249, 255) } else { [System.Drawing.Color]::FromArgb(248, 248, 248) }
+    $card.CellBorderStyle = [System.Windows.Forms.TableLayoutPanelCellBorderStyle]::None
+    [void]$card.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$card.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$card.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$card.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
     $chk = New-Object System.Windows.Forms.CheckBox
-    $chk.Location = New-Object System.Drawing.Point(4, $yPos)
-    $chk.Size = New-Object System.Drawing.Size(520, 22)
+    $chk.AutoSize = $true
     $chk.Font = if ($isReady) { $fontBold } else { $fontRegular }
     $chk.Enabled = $isReady
     $chk.Checked = $isReady -and ([bool]$addon.enabled_by_default)
     $stageTag = if ($isReady) { "Этап $($addon.stage)" } else { "Скоро — Этап $($addon.stage)" }
     $chk.Text = "[$stageTag] $($addon.title)"
     $chk.Tag = $id
-    $pnlAddons.Controls.Add($chk)
+    $chk.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 2)
+    $card.Controls.Add($chk, 0, 0)
     $addonCheckboxes[$id] = $chk
 
     $lblSt = New-Object System.Windows.Forms.Label
-    $lblSt.Location = New-Object System.Drawing.Point(528, ($yPos + 2))
-    $lblSt.Size = New-Object System.Drawing.Size(142, 20)
-    $lblSt.TextAlign = "MiddleRight"
+    $lblSt.AutoSize = $true
+    $lblSt.Anchor = [System.Windows.Forms.AnchorStyles]::Right
+    $lblSt.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
     $lblSt.Text = if ($isReady) { "" } else { "В планах" }
     $lblSt.ForeColor = [System.Drawing.Color]::Gray
-    $pnlAddons.Controls.Add($lblSt)
+    $lblSt.Margin = New-Object System.Windows.Forms.Padding(6, 2, 0, 2)
+    $card.Controls.Add($lblSt, 1, 0)
     $addonStatusLabels[$id] = $lblSt
 
-    $yPos += 22
     $descText = if ($addon.PSObject.Properties["description"]) { [string]$addon.description } else { "" }
+    $lblDesc = $null
     if (-not [string]::IsNullOrWhiteSpace($descText)) {
         $lblDesc = New-Object System.Windows.Forms.Label
-        $lblDesc.Location = New-Object System.Drawing.Point(24, $yPos)
-        $lblDesc.Size = New-Object System.Drawing.Size(646, 28)
+        $lblDesc.AutoSize = $true
+        $lblDesc.Font = $fontSmall
         $lblDesc.ForeColor = [System.Drawing.Color]::DimGray
         $lblDesc.Text = $descText
-        $pnlAddons.Controls.Add($lblDesc)
-        $yPos += 32
-    } else {
-        $yPos += 6
+        $lblDesc.Padding = New-Object System.Windows.Forms.Padding(22, 2, 4, 2)
+        $lblDesc.Margin = New-Object System.Windows.Forms.Padding(0)
+        $card.Controls.Add($lblDesc, 0, 1)
+        $card.SetColumnSpan($lblDesc, 2)
     }
+
+    $pnlAddons.Controls.Add($card)
+    $addonCards.Add(@{ card = $card; chk = $chk; desc = $lblDesc })
 }
 
-# Options
+function Update-AddonCardWidths {
+    $scrollMargin = [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth + 14
+    $targetWidth = [Math]::Max(360, $pnlAddons.ClientSize.Width - $scrollMargin)
+    $pnlAddons.SuspendLayout()
+    foreach ($entry in $addonCards) {
+        $entry.card.MinimumSize = New-Object System.Drawing.Size($targetWidth, 0)
+        $entry.card.MaximumSize = New-Object System.Drawing.Size($targetWidth, 0)
+        if ($null -ne $entry.desc) {
+            $entry.desc.MaximumSize = New-Object System.Drawing.Size(([Math]::Max(240, $targetWidth - 20)), 0)
+        }
+    }
+    $pnlAddons.ResumeLayout($true)
+}
+
+$pnlAddons.Add_SizeChanged({ Update-AddonCardWidths })
+$pnlAddons.Add_MouseEnter({
+    if (-not $txtTarget.Focused) {
+        [void]$pnlAddons.Focus()
+    }
+})
+
+$rootLayout.Controls.Add($grpAddons, 0, 2)
+
+# Row 3: Options
 $grpOptions = New-Object System.Windows.Forms.GroupBox
 $grpOptions.Text = "3. Дополнительные действия"
-$grpOptions.Location = New-Object System.Drawing.Point(16, 348)
-$grpOptions.Size = New-Object System.Drawing.Size(712, 82)
-$grpOptions.Anchor = "Top, Left, Right"
-$form.Controls.Add($grpOptions)
+$grpOptions.Dock = [System.Windows.Forms.DockStyle]::Fill
+$grpOptions.AutoSize = $true
+$grpOptions.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 8)
+$grpOptions.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+
+$optFlow = New-Object System.Windows.Forms.FlowLayoutPanel
+$optFlow.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
+$optFlow.WrapContents = $false
+$optFlow.AutoSize = $true
+$optFlow.Dock = [System.Windows.Forms.DockStyle]::Fill
 
 $chkPip = New-Object System.Windows.Forms.CheckBox
 $chkPip.Text = "Установить Python-зависимости во встроенный Python (например, Kandinsky ImageSR)"
-$chkPip.Location = New-Object System.Drawing.Point(12, 22)
-$chkPip.Size = New-Object System.Drawing.Size(680, 22)
+$chkPip.AutoSize = $true
 $chkPip.Checked = $false
-$grpOptions.Controls.Add($chkPip)
+$chkPip.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 4)
+$optFlow.Controls.Add($chkPip)
+
+$optRow2 = New-Object System.Windows.Forms.FlowLayoutPanel
+$optRow2.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+$optRow2.WrapContents = $true
+$optRow2.AutoSize = $true
+$optRow2.Margin = New-Object System.Windows.Forms.Padding(0)
 
 $chkDownloadBin = New-Object System.Windows.Forms.CheckBox
 $chkDownloadBin.Text = "Докачать бинарники (DLL) из GitHub Releases, если их нет локально"
-$chkDownloadBin.Location = New-Object System.Drawing.Point(12, 48)
-$chkDownloadBin.Size = New-Object System.Drawing.Size(430, 22)
+$chkDownloadBin.AutoSize = $true
 $chkDownloadBin.Checked = $true
-$grpOptions.Controls.Add($chkDownloadBin)
+$chkDownloadBin.Margin = New-Object System.Windows.Forms.Padding(0, 2, 18, 2)
+$optRow2.Controls.Add($chkDownloadBin)
 
 $chkSmoke = New-Object System.Windows.Forms.CheckBox
 $chkSmoke.Text = "Проверить импорт после установки"
-$chkSmoke.Location = New-Object System.Drawing.Point(452, 48)
-$chkSmoke.Size = New-Object System.Drawing.Size(248, 22)
+$chkSmoke.AutoSize = $true
 $chkSmoke.Checked = $true
-$grpOptions.Controls.Add($chkSmoke)
+$chkSmoke.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 2)
+$optRow2.Controls.Add($chkSmoke)
 
-# Action buttons
+$optFlow.Controls.Add($optRow2)
+$grpOptions.Controls.Add($optFlow)
+$rootLayout.Controls.Add($grpOptions, 0, 3)
+
+# Row 4: Action buttons
+$btnGrid = New-Object System.Windows.Forms.TableLayoutPanel
+$btnGrid.Dock = [System.Windows.Forms.DockStyle]::Fill
+$btnGrid.AutoSize = $true
+$btnGrid.ColumnCount = 5
+$btnGrid.RowCount = 1
+$btnGrid.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+[void]$btnGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$btnGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$btnGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$btnGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$btnGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
 $btnInstall = New-Object System.Windows.Forms.Button
 $btnInstall.Text = "Установить / Обновить"
 $btnInstall.Font = $fontBold
-$btnInstall.Location = New-Object System.Drawing.Point(16, 440)
-$btnInstall.Size = New-Object System.Drawing.Size(195, 34)
-$form.Controls.Add($btnInstall)
+$btnInstall.AutoSize = $true
+$btnInstall.MinimumSize = New-Object System.Drawing.Size(185, 34)
+$btnInstall.Padding = New-Object System.Windows.Forms.Padding(8, 0, 8, 0)
+$btnInstall.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
+$btnGrid.Controls.Add($btnInstall, 0, 0)
 
 $btnVerify = New-Object System.Windows.Forms.Button
 $btnVerify.Text = "Проверить установку"
-$btnVerify.Location = New-Object System.Drawing.Point(220, 440)
-$btnVerify.Size = New-Object System.Drawing.Size(165, 34)
-$form.Controls.Add($btnVerify)
+$btnVerify.AutoSize = $true
+$btnVerify.MinimumSize = New-Object System.Drawing.Size(160, 34)
+$btnVerify.Padding = New-Object System.Windows.Forms.Padding(6, 0, 6, 0)
+$btnVerify.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
+$btnGrid.Controls.Add($btnVerify, 1, 0)
 
 $btnUninstall = New-Object System.Windows.Forms.Button
 $btnUninstall.Text = "Удалить все аддоны"
-$btnUninstall.Location = New-Object System.Drawing.Point(394, 440)
-$btnUninstall.Size = New-Object System.Drawing.Size(160, 34)
-$form.Controls.Add($btnUninstall)
+$btnUninstall.AutoSize = $true
+$btnUninstall.MinimumSize = New-Object System.Drawing.Size(155, 34)
+$btnUninstall.Padding = New-Object System.Windows.Forms.Padding(6, 0, 6, 0)
+$btnUninstall.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
+$btnGrid.Controls.Add($btnUninstall, 2, 0)
 
 $btnReleases = New-Object System.Windows.Forms.Button
 $btnReleases.Text = "GitHub Releases"
-$btnReleases.Location = New-Object System.Drawing.Point(568, 440)
-$btnReleases.Size = New-Object System.Drawing.Size(160, 34)
-$btnReleases.Anchor = "Top, Right"
-$form.Controls.Add($btnReleases)
+$btnReleases.AutoSize = $true
+$btnReleases.MinimumSize = New-Object System.Drawing.Size(135, 34)
+$btnReleases.Padding = New-Object System.Windows.Forms.Padding(6, 0, 6, 0)
+$btnReleases.Margin = New-Object System.Windows.Forms.Padding(0)
+$btnGrid.Controls.Add($btnReleases, 4, 0)
 
-# Log box
+$rootLayout.Controls.Add($btnGrid, 0, 4)
+
+# Row 5: Log box
 $txtLog = New-Object System.Windows.Forms.TextBox
 $txtLog.Multiline = $true
 $txtLog.ReadOnly = $true
@@ -295,10 +432,9 @@ $txtLog.ScrollBars = "Vertical"
 $txtLog.Font = $fontMono
 $txtLog.BackColor = [System.Drawing.Color]::FromArgb(24, 24, 28)
 $txtLog.ForeColor = [System.Drawing.Color]::FromArgb(230, 230, 235)
-$txtLog.Location = New-Object System.Drawing.Point(16, 484)
-$txtLog.Size = New-Object System.Drawing.Size(712, 108)
-$txtLog.Anchor = "Top, Bottom, Left, Right"
-$form.Controls.Add($txtLog)
+$txtLog.Dock = [System.Windows.Forms.DockStyle]::Fill
+$txtLog.Margin = New-Object System.Windows.Forms.Padding(0)
+$rootLayout.Controls.Add($txtLog, 0, 5)
 
 # ------------------------------------------------------------------ Logic
 
@@ -320,9 +456,10 @@ function Set-BusyState {
     $script:IsBusy = $Busy
     $btnBrowse.Enabled = -not $Busy
     $txtTarget.Enabled = -not $Busy
-    $btnInstall.Enabled = (-not $Busy) -and (Test-ChaiNNerFolder $txtTarget.Text)
-    $btnVerify.Enabled = (-not $Busy) -and (Test-ChaiNNerFolder $txtTarget.Text)
-    $btnUninstall.Enabled = (-not $Busy) -and (Test-ChaiNNerFolder $txtTarget.Text)
+    $valid = Test-ChaiNNerFolder $txtTarget.Text
+    $btnInstall.Enabled = (-not $Busy) -and $valid
+    $btnVerify.Enabled = (-not $Busy) -and $valid
+    $btnUninstall.Enabled = (-not $Busy) -and $valid
 }
 
 function Refresh-TargetStatus {
@@ -365,6 +502,7 @@ function Refresh-TargetStatus {
             $addonStatusLabels[$id].ForeColor = [System.Drawing.Color]::DimGray
         }
     }
+    Update-AddonCardWidths
     Set-BusyState -Busy $script:IsBusy
 }
 
@@ -439,6 +577,7 @@ $btnBrowse.Add_Click({
 })
 
 $txtTarget.Add_Leave({ Refresh-TargetStatus })
+$form.Add_Shown({ Update-AddonCardWidths })
 
 $btnInstall.Add_Click({
     $folder = $txtTarget.Text.Trim()
@@ -493,6 +632,7 @@ $initialTarget = Find-DefaultChaiNNerTarget
 if (-not [string]::IsNullOrWhiteSpace($initialTarget)) {
     $txtTarget.Text = $initialTarget
 }
+Update-AddonCardWidths
 Refresh-TargetStatus
 Append-Log "Менеджер готов. Выберите папку chaiNNer-C и нажмите «Установить / Обновить»."
 
