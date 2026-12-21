@@ -41,6 +41,8 @@ param(
 
     [switch]$Uninstall,
 
+    [string]$ManifestPath,
+
     [switch]$DryRun
 )
 
@@ -54,7 +56,10 @@ try {
 }
 
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ManifestPath = Join-Path $RepoRoot "addons.json"
+if ([string]::IsNullOrWhiteSpace($ManifestPath)) {
+    $ManifestPath = Join-Path $RepoRoot "addons.json"
+}
+$ManifestPath = (Resolve-Path -LiteralPath $ManifestPath).Path
 if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
     throw "Manifest not found: $ManifestPath"
 }
@@ -254,24 +259,39 @@ function Get-CompatibilityReport {
         } catch {
         }
     }
+    $allEntrypoints = New-Object System.Collections.Generic.List[object]
     foreach ($addon in $ReadyAddonsList) {
-        foreach ($ep in @($addon.entrypoints)) {
-            $targetRel = [string]$ep.target
-            $targetFull = Join-Path $src $targetRel
-            if (Test-Path -LiteralPath $targetFull -PathType Leaf) {
-                $normTarget = $targetRel.Replace("/", "\").ToLowerInvariant()
-                $isManaged = $false
-                foreach ($mp in $managedPaths) {
-                    if (([string]$mp).Replace("/", "\").ToLowerInvariant() -eq $normTarget) {
-                        $isManaged = $true
-                        break
-                    }
+        if ($addon.PSObject.Properties["entrypoints"] -and $null -ne $addon.entrypoints) {
+            foreach ($ep in @($addon.entrypoints)) {
+                $allEntrypoints.Add($ep)
+            }
+        }
+    }
+    if ($PackManifest.PSObject.Properties["shared_libs"] -and $null -ne $PackManifest.shared_libs) {
+        foreach ($lib in @($PackManifest.shared_libs)) {
+            if ($lib.PSObject.Properties["entrypoints"]) {
+                foreach ($ep in @($lib.entrypoints)) {
+                    $allEntrypoints.Add($ep)
                 }
-                if (-not $isManaged) {
-                    $head = Get-Content -LiteralPath $targetFull -TotalCount 3 -Encoding UTF8 -ErrorAction SilentlyContinue
-                    if (-not (($head -join "`n").Contains("Drop-in entrypoint for Rift73/chaiNNer-C"))) {
-                        $blockers.Add("Конфликт файла: '$targetRel' уже существует и не принадлежит chaiNNer-C-Addons. Установка отменена, чтобы не перезаписать чужой файл.")
-                    }
+            }
+        }
+    }
+    foreach ($ep in $allEntrypoints) {
+        $targetRel = [string]$ep.target
+        $targetFull = Join-Path $src $targetRel
+        if (Test-Path -LiteralPath $targetFull -PathType Leaf) {
+            $normTarget = $targetRel.Replace("/", "\").ToLowerInvariant()
+            $isManaged = $false
+            foreach ($mp in $managedPaths) {
+                if (([string]$mp).Replace("/", "\").ToLowerInvariant() -eq $normTarget) {
+                    $isManaged = $true
+                    break
+                }
+            }
+            if (-not $isManaged) {
+                $head = Get-Content -LiteralPath $targetFull -TotalCount 3 -Encoding UTF8 -ErrorAction SilentlyContinue
+                if (-not (($head -join "`n").Contains("Drop-in entrypoint for Rift73/chaiNNer-C"))) {
+                    $blockers.Add("Конфликт файла: '$targetRel' уже существует и не принадлежит chaiNNer-C-Addons. Установка отменена, чтобы не перезаписать чужой файл.")
                 }
             }
         }
@@ -685,7 +705,10 @@ function Download-AddonBinaryAsset {
 function Install-SharedLibraries {
     param(
         [string]$NamespaceRoot,
-        [System.Collections.Generic.List[string]]$TrackedPaths
+        [string]$BackendSrc,
+        [System.Collections.Generic.List[string]]$TrackedPaths,
+        [System.Collections.Hashtable]$SharedState,
+        [string[]]$SelectedIds
     )
 
     if (-not $PackManifest.PSObject.Properties["shared_libs"] -or $null -eq $PackManifest.shared_libs) {
@@ -698,91 +721,416 @@ function Install-SharedLibraries {
         $dstDir = Join-Path $NamespaceRoot $targetSub
         $relTracked = Join-Path $Namespace $targetSub
 
-        $bundledDir = if ($lib.PSObject.Properties["bundled_dir"] -and -not [string]::IsNullOrWhiteSpace([string]$lib.bundled_dir)) {
-            Join-Path $RepoRoot ([string]$lib.bundled_dir)
-        } else { "" }
-
-        $siblingRoot = if ($lib.PSObject.Properties["local_sibling_dir"] -and -not [string]::IsNullOrWhiteSpace([string]$lib.local_sibling_dir)) {
-            [System.IO.Path]::GetFullPath((Join-Path $RepoRoot ([string]$lib.local_sibling_dir)))
-        } else { "" }
-
-        $pkgSub = [string]$lib.package_src_subpath
-        $cardsSub = [string]$lib.cards_subpath
-        $siblingPkg = if (-not [string]::IsNullOrWhiteSpace($siblingRoot)) { Join-Path $siblingRoot $pkgSub } else { "" }
-        $siblingCards = if (-not [string]::IsNullOrWhiteSpace($siblingRoot) -and -not [string]::IsNullOrWhiteSpace($cardsSub)) { Join-Path $siblingRoot $cardsSub } else { "" }
-
-        # 1. Vendored inside release zip (vendor/spandrel_diff)
-        if (-not [string]::IsNullOrWhiteSpace($bundledDir) -and (Test-Path -LiteralPath (Join-Path $bundledDir "__init__.py") -PathType Leaf)) {
-            if ($DryRun) {
-                Write-LogLine "[DRY-RUN] Shared lib '$libId' (bundled): $bundledDir -> $dstDir"
-            } else {
-                Copy-CleanPythonTree -SourceDir $bundledDir -DestDir $dstDir
-                Write-LogLine "[SHARED-LIB] Installed '$libId' from bundled vendor -> $dstDir"
-            }
-            $TrackedPaths.Add($relTracked)
+        # Refcounted: only install when at least one selected addon depends on it.
+        $dependents = @()
+        if ($lib.PSObject.Properties["for_addons"] -and $null -ne $lib.for_addons) {
+            $dependents = @($lib.for_addons | Where-Object { $SelectedIds -contains ([string]$_) })
+        }
+        if ($dependents.Count -eq 0) {
             continue
         }
 
-        # 2. Local sibling checkout (../LazySD-Models)
-        if (-not [string]::IsNullOrWhiteSpace($siblingPkg) -and (Test-Path -LiteralPath (Join-Path $siblingPkg "__init__.py") -PathType Leaf)) {
+        $libPaths = New-Object System.Collections.Generic.List[string]
+        $libEntryPoints = New-Object System.Collections.Generic.List[string]
+
+        # 1. Source-dir shared lib (e.g. generative_core): copy the package tree.
+        if ($lib.PSObject.Properties["source_dir"] -and -not [string]::IsNullOrWhiteSpace([string]$lib.source_dir)) {
+            $srcDir = Join-Path $RepoRoot ([string]$lib.source_dir)
+            if (-not (Test-Path -LiteralPath $srcDir -PathType Container)) {
+                throw "Shared lib '$libId' source dir missing: $srcDir"
+            }
             if ($DryRun) {
-                Write-LogLine "[DRY-RUN] Shared lib '$libId' (sibling): $siblingPkg + $siblingCards -> $dstDir"
+                Write-LogLine "[DRY-RUN] Shared lib '$libId' (source): $srcDir -> $dstDir"
             } else {
-                Copy-CleanPythonTree -SourceDir $siblingPkg -DestDir $dstDir
-                if (-not [string]::IsNullOrWhiteSpace($siblingCards) -and (Test-Path -LiteralPath $siblingCards -PathType Container)) {
-                    Copy-CleanPythonTree -SourceDir $siblingCards -DestDir (Join-Path $dstDir "models")
+                Copy-CleanPythonTree -SourceDir $srcDir -DestDir $dstDir
+                Write-LogLine "[SHARED-LIB] Installed '$libId' (source) -> $dstDir"
+            }
+            $libPaths.Add($relTracked)
+            $TrackedPaths.Add($relTracked)
+        } else {
+            $bundledDir = if ($lib.PSObject.Properties["bundled_dir"] -and -not [string]::IsNullOrWhiteSpace([string]$lib.bundled_dir)) {
+                Join-Path $RepoRoot ([string]$lib.bundled_dir)
+            } else { "" }
+
+            $siblingRoot = if ($lib.PSObject.Properties["local_sibling_dir"] -and -not [string]::IsNullOrWhiteSpace([string]$lib.local_sibling_dir)) {
+                [System.IO.Path]::GetFullPath((Join-Path $RepoRoot ([string]$lib.local_sibling_dir)))
+            } else { "" }
+
+            $pkgSub = [string]$lib.package_src_subpath
+            $cardsSub = [string]$lib.cards_subpath
+            $siblingPkg = if (-not [string]::IsNullOrWhiteSpace($siblingRoot)) { Join-Path $siblingRoot $pkgSub } else { "" }
+            $siblingCards = if (-not [string]::IsNullOrWhiteSpace($siblingRoot) -and -not [string]::IsNullOrWhiteSpace($cardsSub)) { Join-Path $siblingRoot $cardsSub } else { "" }
+
+            # 2. Vendored inside release zip (vendor/spandrel_diff)
+            if (-not [string]::IsNullOrWhiteSpace($bundledDir) -and (Test-Path -LiteralPath (Join-Path $bundledDir "__init__.py") -PathType Leaf)) {
+                if ($DryRun) {
+                    Write-LogLine "[DRY-RUN] Shared lib '$libId' (bundled): $bundledDir -> $dstDir"
+                } else {
+                    Copy-CleanPythonTree -SourceDir $bundledDir -DestDir $dstDir
+                    Write-LogLine "[SHARED-LIB] Installed '$libId' from bundled vendor -> $dstDir"
                 }
-                Write-LogLine "[SHARED-LIB] Installed '$libId' from local repo ($siblingRoot) -> $dstDir"
+                $libPaths.Add($relTracked)
+                $TrackedPaths.Add($relTracked)
+            } elseif (-not [string]::IsNullOrWhiteSpace($siblingPkg) -and (Test-Path -LiteralPath (Join-Path $siblingPkg "__init__.py") -PathType Leaf)) {
+                # 3. Local sibling checkout (../LazySD-Models)
+                if ($DryRun) {
+                    Write-LogLine "[DRY-RUN] Shared lib '$libId' (sibling): $siblingPkg + $siblingCards -> $dstDir"
+                } else {
+                    Copy-CleanPythonTree -SourceDir $siblingPkg -DestDir $dstDir
+                    if (-not [string]::IsNullOrWhiteSpace($siblingCards) -and (Test-Path -LiteralPath $siblingCards -PathType Container)) {
+                        Copy-CleanPythonTree -SourceDir $siblingCards -DestDir (Join-Path $dstDir "models")
+                    }
+                    Write-LogLine "[SHARED-LIB] Installed '$libId' from local repo ($siblingRoot) -> $dstDir"
+                }
+                $libPaths.Add($relTracked)
+                $TrackedPaths.Add($relTracked)
+            } else {
+                # 4. Download archive zip from GitHub (no git required for end users)
+                $repo = [string]$lib.repo
+                $branch = if ($lib.PSObject.Properties["branch"] -and -not [string]::IsNullOrWhiteSpace([string]$lib.branch)) { [string]$lib.branch } else { "main" }
+                $zipUrl = "https://github.com/$repo/archive/refs/heads/$branch.zip"
+                if ($DryRun) {
+                    Write-LogLine "[DRY-RUN] Shared lib '$libId' (GitHub archive): $zipUrl -> $dstDir"
+                    $libPaths.Add($relTracked)
+                    $TrackedPaths.Add($relTracked)
+                } else {
+                    $tempId = [Guid]::NewGuid().ToString("N")
+                    $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) "chainner-lib-$libId-$tempId.zip"
+                    $tempExtract = Join-Path ([System.IO.Path]::GetTempPath()) "chainner-lib-$libId-$tempId"
+                    try {
+                        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                        $headers = @{ "User-Agent" = "chaiNNer-C-Addons-Installer" }
+                        Write-LogLine "[SHARED-LIB] Downloading '$libId' from $zipUrl..."
+                        Invoke-WebRequest -Uri $zipUrl -OutFile $tempZip -Headers $headers -UseBasicParsing -TimeoutSec 60
+                        Expand-Archive -LiteralPath $tempZip -DestinationPath $tempExtract -Force
+                        $extractedRoot = Get-ChildItem -LiteralPath $tempExtract -Directory | Select-Object -First 1
+                        if ($null -eq $extractedRoot) {
+                            throw "Archive contained no root directory."
+                        }
+                        $extractedPkg = Join-Path $extractedRoot.FullName $pkgSub
+                        if (-not (Test-Path -LiteralPath (Join-Path $extractedPkg "__init__.py") -PathType Leaf)) {
+                            throw "Package subpath '$pkgSub' not found inside downloaded archive."
+                        }
+                        Copy-CleanPythonTree -SourceDir $extractedPkg -DestDir $dstDir
+                        if (-not [string]::IsNullOrWhiteSpace($cardsSub)) {
+                            $extractedCards = Join-Path $extractedRoot.FullName $cardsSub
+                            if (Test-Path -LiteralPath $extractedCards -PathType Container) {
+                                Copy-CleanPythonTree -SourceDir $extractedCards -DestDir (Join-Path $dstDir "models")
+                            }
+                        }
+                        Write-LogLine "[SHARED-LIB] Installed '$libId' from GitHub ($repo@$branch) -> $dstDir"
+                        $libPaths.Add($relTracked)
+                        $TrackedPaths.Add($relTracked)
+                    } catch {
+                        Write-LogLine "[WARN] Could not install shared library '$libId' ($($_.Exception.Message)). Addon will fall back to local GGUF probe."
+                    } finally {
+                        if (Test-Path -LiteralPath $tempZip) {
+                            Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue
+                        }
+                        if (Test-Path -LiteralPath $tempExtract) {
+                            Remove-Item -LiteralPath $tempExtract -Recurse -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                }
             }
-            $TrackedPaths.Add($relTracked)
-            continue
         }
 
-        # 3. Download archive zip from GitHub (no git required for end users)
-        $repo = [string]$lib.repo
-        $branch = if ($lib.PSObject.Properties["branch"] -and -not [string]::IsNullOrWhiteSpace([string]$lib.branch)) { [string]$lib.branch } else { "main" }
-        $zipUrl = "https://github.com/$repo/archive/refs/heads/$branch.zip"
+        # Shared-lib entrypoints (e.g. generative_core -> sdcpp_addon.py).
+        if ($lib.PSObject.Properties["entrypoints"] -and $null -ne $lib.entrypoints) {
+            foreach ($ep in @($lib.entrypoints)) {
+                $epSrc = Join-Path $RepoRoot ([string]$ep.source)
+                $epDst = Join-Path $BackendSrc ([string]$ep.target)
+                if (-not (Test-Path -LiteralPath $epSrc -PathType Leaf)) {
+                    throw "Shared-lib entrypoint source missing: $epSrc"
+                }
+                $epParent = Split-Path -Parent $epDst
+                if (-not (Test-Path -LiteralPath $epParent -PathType Container)) {
+                    throw "Target package directory does not exist in chaiNNer-C: $epParent"
+                }
+                if ($DryRun) {
+                    Write-LogLine "[DRY-RUN] Shared-lib entrypoint: $epSrc -> $epDst"
+                } else {
+                    Copy-Item -LiteralPath $epSrc -Destination $epDst -Force
+                    Write-LogLine "[ENTRYPOINT] $epDst"
+                }
+                $libEntryPoints.Add([string]$ep.target)
+                $TrackedPaths.Add([string]$ep.target)
+            }
+        }
+
+        $SharedState[$libId] = @{
+            paths       = @($libPaths)
+            entrypoints = @($libEntryPoints)
+            dependents  = @($dependents)
+        }
+    }
+}
+
+function Get-VendorCacheRoot {
+    $base = $env:CHAINNER_ADDONS_VENDOR_CACHE
+    if ([string]::IsNullOrWhiteSpace($base)) {
+        $base = Join-Path $env:LOCALAPPDATA "chaiNNer-C-Addons\vendor-cache"
+    }
+    return $base
+}
+
+function Get-WheelCacheRoot {
+    $base = $env:CHAINNER_ADDONS_WHEEL_CACHE
+    if ([string]::IsNullOrWhiteSpace($base)) {
+        $base = Join-Path $env:LOCALAPPDATA "chaiNNer-C-Addons\wheel-cache"
+    }
+    return $base
+}
+
+function Expand-ZipToDirectory {
+    <#
+    .SYNOPSIS
+        Extract a .zip into $DestDir, overwriting existing files. Uses
+        System.IO.Compression.ZipFile so it works on Windows PowerShell 5.1
+        (where Expand-Archive chokes on non-.zip extensions such as .whl).
+    #>
+    param(
+        [string]$ZipPath,
+        [string]$DestDir,
+        [string[]]$ExcludeGlobs = @()
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $destFull = [System.IO.Path]::GetFullPath($DestDir)
+    if (-not (Test-Path -LiteralPath $destFull -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $destFull | Out-Null
+    }
+    $normalizedGlobs = @()
+    foreach ($g in $ExcludeGlobs) {
+        $normalizedGlobs += ($g.Replace("/", "\").Replace("**", "*"))
+    }
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $rel = $entry.FullName.Replace("/", "\")
+            # The exclude globs must be applied to directory entries as well,
+            # otherwise an excluded folder (e.g. entropack) survives as an empty
+            # directory in the destination.
+            $skip = $false
+            foreach ($g in $normalizedGlobs) {
+                if ($rel -like $g) { $skip = $true; break }
+            }
+            if ($skip) { continue }
+
+            if ([string]::IsNullOrEmpty($entry.Name)) {
+                $dirRel = $rel.TrimEnd("\")
+                if ($dirRel) {
+                    $d = Join-Path $destFull $dirRel
+                    $dFull = [System.IO.Path]::GetFullPath($d)
+                    if (-not $dFull.StartsWith("$destFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                        throw "Refusing to extract an entry outside the destination: $rel"
+                    }
+                    if (-not (Test-Path -LiteralPath $dFull -PathType Container)) {
+                        New-Item -ItemType Directory -Force -Path $dFull | Out-Null
+                    }
+                }
+                continue
+            }
+
+            $out = Join-Path $destFull $rel
+            $outFull = [System.IO.Path]::GetFullPath($out)
+            if (-not $outFull.StartsWith("$destFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing to extract an entry outside the destination: $rel"
+            }
+            $parent = Split-Path -Parent $outFull
+            if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+                New-Item -ItemType Directory -Force -Path $parent | Out-Null
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $outFull, $true)
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+function Expand-WheelToVendor {
+    <#
+    .SYNOPSIS
+        Unpack a wheel (.whl) directly into $VendorDir, preserving *.dist-info and
+        promoting any *.data/{purelib,platlib} contents into the vendor root.
+    #>
+    param(
+        [string]$WheelPath,
+        [string]$VendorDir
+    )
+    if (-not (Test-Path -LiteralPath $VendorDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $VendorDir | Out-Null
+    }
+    # PS 5.1 Expand-Archive rejects the .whl extension: copy/alias to .zip first.
+    $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) ("wheel-" + [Guid]::NewGuid().ToString("N") + ".zip")
+    Copy-Item -LiteralPath $WheelPath -Destination $tempZip -Force
+    try {
+        Expand-ZipToDirectory -ZipPath $tempZip -DestDir $VendorDir
+    } finally {
+        if (Test-Path -LiteralPath $tempZip) {
+            Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Promote *.data/purelib and *.data/platlib into the vendor root.
+    $dataDirs = @(Get-ChildItem -LiteralPath $VendorDir -Directory -Filter "*.data" -ErrorAction SilentlyContinue)
+    foreach ($dd in $dataDirs) {
+        foreach ($sub in @("purelib", "platlib")) {
+            $sp = Join-Path $dd.FullName $sub
+            if (Test-Path -LiteralPath $sp -PathType Container) {
+                foreach ($item in @(Get-ChildItem -LiteralPath $sp -Force)) {
+                    $dest = Join-Path $VendorDir $item.Name
+                    if (Test-Path -LiteralPath $dest) {
+                        Remove-Item -LiteralPath $dest -Recurse -Force
+                    }
+                    Move-Item -LiteralPath $item.FullName -Destination $dest -Force
+                }
+            }
+        }
+        Remove-Item -LiteralPath $dd.FullName -Recurse -Force
+    }
+}
+
+function Install-VendorArchive {
+    param(
+        [object]$Arc,
+        [string]$AddonDestDir,
+        [string]$VendorDir
+    )
+    $id = [string]$Arc.id
+    $subpath = ([string]$Arc.extract_subpath).Replace("/", "\")
+    $targetSub = ([string]$Arc.target_subdir).Replace("/", "\")
+    $destDir = Join-Path $AddonDestDir $targetSub
+    $exclude = @()
+    if ($Arc.PSObject.Properties["exclude_globs"] -and $null -ne $Arc.exclude_globs) {
+        $exclude = @($Arc.exclude_globs)
+    }
+    $cacheKey = "default"
+    if ($Arc.PSObject.Properties["cache_key"] -and -not [string]::IsNullOrWhiteSpace([string]$Arc.cache_key)) {
+        $cacheKey = [string]$Arc.cache_key
+    }
+    $cacheDir = Join-Path (Get-VendorCacheRoot) ($id + "\" + $cacheKey)
+    $cachedZip = Join-Path $cacheDir "archive.zip"
+    $bundled = ""
+    if ($Arc.PSObject.Properties["bundled_dir"] -and -not [string]::IsNullOrWhiteSpace([string]$Arc.bundled_dir)) {
+        $bundled = [string]$Arc.bundled_dir
+    }
+
+    $tempExtract = $null
+    $extractRoot = $null
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($bundled)) {
+            if ([System.IO.Path]::IsPathRooted($bundled)) {
+                $bundledFull = [System.IO.Path]::GetFullPath($bundled)
+            } else {
+                $bundledFull = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $bundled))
+            }
+            if (Test-Path -LiteralPath $bundledFull -PathType Leaf) {
+                $tempExtract = Join-Path ([System.IO.Path]::GetTempPath()) ("vendor-" + [Guid]::NewGuid().ToString("N"))
+                Expand-ZipToDirectory -ZipPath $bundledFull -DestDir $tempExtract -ExcludeGlobs $exclude
+                $rootDir = Get-ChildItem -LiteralPath $tempExtract -Directory | Select-Object -First 1
+                if ($null -eq $rootDir) {
+                    throw "vendor_archive '$id' bundled zip contained no root directory."
+                }
+                $extractRoot = $rootDir.FullName
+            } elseif (Test-Path -LiteralPath $bundledFull -PathType Container) {
+                $extractRoot = $bundledFull
+            } else {
+                throw "vendor_archive '$id' bundled_dir not found: $bundledFull"
+            }
+            Write-LogLine "[VENDOR] Using bundled archive for '$id': $bundledFull"
+        } else {
+            if (-not (Test-Path -LiteralPath $cachedZip -PathType Leaf)) {
+                if (-not $DryRun) {
+                    Write-LogLine "[VENDOR] Downloading '$id' archive from $([string]$Arc.url)..."
+                    New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+                    Invoke-FastFileDownload -Url ([string]$Arc.url) -OutFile $cachedZip
+                } else {
+                    Write-LogLine "[DRY-RUN] Download vendor archive '$id' -> $cachedZip"
+                }
+            }
+            if (-not $DryRun) {
+                $tempExtract = Join-Path ([System.IO.Path]::GetTempPath()) ("vendor-" + [Guid]::NewGuid().ToString("N"))
+                Expand-ZipToDirectory -ZipPath $cachedZip -DestDir $tempExtract -ExcludeGlobs $exclude
+                $extractedRoot = Get-ChildItem -LiteralPath $tempExtract -Directory | Select-Object -First 1
+                if ($null -eq $extractedRoot) {
+                    throw "Archive '$id' contained no root directory."
+                }
+                $extractRoot = $extractedRoot.FullName
+            }
+        }
+
         if ($DryRun) {
-            Write-LogLine "[DRY-RUN] Shared lib '$libId' (GitHub archive): $zipUrl -> $dstDir"
-            $TrackedPaths.Add($relTracked)
-            continue
+            Write-LogLine "[DRY-RUN] Extract vendor '$id' -> $destDir"
+        } elseif ($null -ne $extractRoot) {
+            $src = Join-Path $extractRoot $subpath
+            if (-not (Test-Path -LiteralPath $src -PathType Container)) {
+                throw "vendor_archive '$id' subpath '$subpath' not found in archive."
+            }
+            Remove-InstalledPath -PathToRemove $destDir
+            Copy-CleanPythonTree -SourceDir $src -DestDir $destDir
+            Write-LogLine "[VENDOR] Installed '$id' -> $destDir"
         }
+    } finally {
+        if ($null -ne $tempExtract -and (Test-Path -LiteralPath $tempExtract)) {
+            Remove-Item -LiteralPath $tempExtract -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 
-        $tempId = [Guid]::NewGuid().ToString("N")
-        $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) "chainner-lib-$libId-$tempId.zip"
-        $tempExtract = Join-Path ([System.IO.Path]::GetTempPath()) "chainner-lib-$libId-$tempId"
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            $headers = @{ "User-Agent" = "chaiNNer-C-Addons-Installer" }
-            Write-LogLine "[SHARED-LIB] Downloading '$libId' from $zipUrl..."
-            Invoke-WebRequest -Uri $zipUrl -OutFile $tempZip -Headers $headers -UseBasicParsing -TimeoutSec 60
-            Expand-Archive -LiteralPath $tempZip -DestinationPath $tempExtract -Force
-            $extractedRoot = Get-ChildItem -LiteralPath $tempExtract -Directory | Select-Object -First 1
-            if ($null -eq $extractedRoot) {
-                throw "Archive contained no root directory."
-            }
-            $extractedPkg = Join-Path $extractedRoot.FullName $pkgSub
-            if (-not (Test-Path -LiteralPath (Join-Path $extractedPkg "__init__.py") -PathType Leaf)) {
-                throw "Package subpath '$pkgSub' not found inside downloaded archive."
-            }
-            Copy-CleanPythonTree -SourceDir $extractedPkg -DestDir $dstDir
-            if (-not [string]::IsNullOrWhiteSpace($cardsSub)) {
-                $extractedCards = Join-Path $extractedRoot.FullName $cardsSub
-                if (Test-Path -LiteralPath $extractedCards -PathType Container) {
-                    Copy-CleanPythonTree -SourceDir $extractedCards -DestDir (Join-Path $dstDir "models")
-                }
-            }
-            Write-LogLine "[SHARED-LIB] Installed '$libId' from GitHub ($repo@$branch) -> $dstDir"
-            $TrackedPaths.Add($relTracked)
-        } catch {
-            Write-LogLine "[WARN] Could not install shared library '$libId' ($($_.Exception.Message)). Addon will fall back to local GGUF probe."
-        } finally {
-            if (Test-Path -LiteralPath $tempZip) {
-                Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue
-            }
-            if (Test-Path -LiteralPath $tempExtract) {
-                Remove-Item -LiteralPath $tempExtract -Recurse -Force -ErrorAction SilentlyContinue
-            }
+function Install-VendorWheel {
+    param(
+        [object]$Wh,
+        [string]$VendorDir
+    )
+    $filename = [string]$Wh.filename
+    $sha = [string]$Wh.sha256
+    $cacheDir = Get-WheelCacheRoot
+    $cachedWheel = Join-Path $cacheDir $filename
+
+    if (-not (Test-Path -LiteralPath $cachedWheel -PathType Leaf)) {
+        if ($DryRun) {
+            Write-LogLine "[DRY-RUN] Download wheel '$filename': $([string]$Wh.url) -> $cachedWheel"
+            return
+        }
+        Write-LogLine "[WHEEL] Downloading $filename..."
+        New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+        Invoke-FastFileDownload -Url ([string]$Wh.url) -OutFile $cachedWheel
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($sha)) {
+        $actual = (Get-FileHash -LiteralPath $cachedWheel -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $sha.ToLowerInvariant()) {
+            throw "SHA-256 mismatch for wheel ${filename}: expected $sha, got $actual"
+        }
+    }
+
+    if ($DryRun) {
+        Write-LogLine "[DRY-RUN] Unpack wheel '$filename' -> $VendorDir"
+        return
+    }
+    Expand-WheelToVendor -WheelPath $cachedWheel -VendorDir $VendorDir
+    Write-LogLine "[WHEEL] Unpacked $filename -> $VendorDir"
+}
+
+function Install-VendorAssets {
+    param(
+        [object]$Addon,
+        [string]$AddonDestDir
+    )
+    $hasArchives = $Addon.PSObject.Properties["vendor_archives"] -and $null -ne $Addon.vendor_archives
+    $hasWheels = $Addon.PSObject.Properties["vendor_wheels"] -and $null -ne $Addon.vendor_wheels
+    if (-not $hasArchives -and -not $hasWheels) {
+        return
+    }
+    $vendorDir = Join-Path $AddonDestDir "_vendor"
+    if ($hasArchives) {
+        foreach ($arc in @($Addon.vendor_archives)) {
+            Install-VendorArchive -Arc $arc -AddonDestDir $AddonDestDir -VendorDir $vendorDir
+        }
+    }
+    if ($hasWheels) {
+        foreach ($wh in @($Addon.vendor_wheels)) {
+            Install-VendorWheel -Wh $wh -VendorDir $vendorDir
         }
     }
 }
@@ -809,13 +1157,37 @@ function Invoke-SmokeTest {
             continue
         }
         $st = $addon.smoke_test
-        $hostPkg = [string]$st.host_package
-        $epMod = [string]$st.entrypoint_module
-        $expectedCsv = (@($st.expected_nodes) -join ",")
+        $smokeKind = if ($st.PSObject.Properties["kind"]) { [string]$st.kind } else { "nodes" }
+        $hostPkg = ""
+        $epMod = ""
+        $expectedCsv = ""
+        $checksCsv = ""
+        $symbolsCsv = ""
+        $metaJson = "{}"
+        $vendorMetaJson = "{}"
 
-        # Pass arguments via environment variables so Windows PowerShell 5.1
-        # never strips double quotes inside python -c strings.
-        $pyCode = "import importlib, os, sys; from api import registry; importlib.import_module(os.environ['CHAINNER_SMOKE_HOST']); importlib.import_module(os.environ['CHAINNER_SMOKE_EP']); registry._refresh_nodes(); expected = [x for x in os.environ['CHAINNER_SMOKE_EXPECTED'].split(',') if x]; missing = [s for s in expected if s not in registry.nodes]; sd_init = os.path.join(os.environ['CHAINNER_SMOKE_SRC'], '_chainner_addons', 'spandrel_diff', '__init__.py'); sd_cards = len(importlib.import_module('_chainner_addons.spandrel_diff').load_registry().cards) if os.path.isfile(sd_init) else -1; print('SPANDREL_DIFF OK:', sd_cards, 'cards') if sd_cards >= 0 else None; dll_path = os.path.join(os.environ['CHAINNER_SMOKE_SRC'], '_chainner_addons', 'sdcpp', 'bin', 'stable-diffusion.dll'); loader_mod = importlib.import_module('_chainner_addons.sdcpp.abi.loader') if os.path.isfile(dll_path) else None; v2_ok = loader_mod.has_sdcpp_v2(refresh=True) if loader_mod is not None else None; api_v2 = loader_mod.get_api() if v2_ok else None; print('SDCPP_V2 OK: commit=' + api_v2.commit(), 'devices=' + str(api_v2.list_devices())) if api_v2 is not None else (print('SDCPP_V2 WARN:', loader_mod.probe_error()) if v2_ok is False else None); print('MISSING NODES:', missing) if missing else print('SMOKE OK:', expected); sys.exit(2 if (missing or sd_cards == 0) else 0)"
+        if ($smokeKind -eq "diffsynth") {
+            # Zero-pip DiffSynth smoke: import the vendored packages from _vendor
+            # (appended to sys.path, never site-packages) and verify metadata.
+            $checksCsv = (@($st.vendor_checks) -join ",")
+            $symbolsCsv = (@($st.expected_symbols) -join ",")
+            $metaJson = "{}"
+            if ($st.PSObject.Properties["metadata_versions"] -and $null -ne $st.metadata_versions) {
+                $metaJson = ($st.metadata_versions | ConvertTo-Json -Compress)
+            }
+            if ($st.PSObject.Properties["vendor_dist_versions"] -and $null -ne $st.vendor_dist_versions) {
+                $vendorMetaJson = ($st.vendor_dist_versions | ConvertTo-Json -Compress)
+            }
+            $pyCode = "import importlib, importlib.metadata as md, json, os, sys; src = os.environ['CHAINNER_SMOKE_SRC']; vendor = os.path.join(src, '_chainner_addons', 'diffsynth', '_vendor'); sys.path.append(vendor); mods = [m for m in os.environ['CHAINNER_SMOKE_CHECKS'].split(',') if m]; missing = [m for m in mods if importlib.util.find_spec(m) is None]; [importlib.import_module(m) for m in mods if m not in missing]; expected = json.loads(os.environ['CHAINNER_SMOKE_META']); bad = []; [bad.append((k, md.version(k))) for k, v in expected.items() if md.version(k) != v]; vexpected = json.loads(os.environ['CHAINNER_SMOKE_VENDOR_META']); vfound = {d.metadata['Name'].lower(): d.version for d in md.distributions(path=[vendor])}; vbad = [(k, vfound.get(k.lower())) for k, v in vexpected.items() if vfound.get(k.lower()) != v]; importlib.import_module('diffsynth'); syms_missing = []; [(lambda s: syms_missing.append(s) if not hasattr(importlib.import_module(s.rsplit('.', 1)[0]) if '.' in s else sys.modules['diffsynth'], s.rsplit('.', 1)[-1]) else None)(item) for item in os.environ['CHAINNER_SMOKE_SYMBOLS'].split(',') if item]; print('DIFFSYNTH VENDOR OK:', mods, 'META:', expected, 'VENDOR:', vexpected) if not (missing or bad or vbad or syms_missing) else print('DIFFSYNTH VENDOR MISSING:', missing, 'META_BAD:', bad, 'VENDOR_BAD:', vbad, 'SYMBOLS_MISSING:', syms_missing); sys.exit(2 if (missing or bad or vbad or syms_missing) else 0)"
+        } else {
+            $hostPkg = [string]$st.host_package
+            $epMod = [string]$st.entrypoint_module
+            $expectedCsv = (@($st.expected_nodes) -join ",")
+
+            # Pass arguments via environment variables so Windows PowerShell 5.1
+            # never strips double quotes inside python -c strings.
+            $pyCode = "import importlib, os, sys; from api import registry; importlib.import_module(os.environ['CHAINNER_SMOKE_HOST']); importlib.import_module(os.environ['CHAINNER_SMOKE_EP']); registry._refresh_nodes(); expected = [x for x in os.environ['CHAINNER_SMOKE_EXPECTED'].split(',') if x]; missing = [s for s in expected if s not in registry.nodes]; sd_init = os.path.join(os.environ['CHAINNER_SMOKE_SRC'], '_chainner_addons', 'spandrel_diff', '__init__.py'); sd_cards = len(importlib.import_module('_chainner_addons.spandrel_diff').load_registry().cards) if os.path.isfile(sd_init) else -1; print('SPANDREL_DIFF OK:', sd_cards, 'cards') if sd_cards >= 0 else None; dll_path = os.path.join(os.environ['CHAINNER_SMOKE_SRC'], '_chainner_addons', 'sdcpp', 'bin', 'stable-diffusion.dll'); loader_mod = importlib.import_module('_chainner_addons.sdcpp.abi.loader') if os.path.isfile(dll_path) else None; v2_ok = loader_mod.has_sdcpp_v2(refresh=True) if loader_mod is not None else None; api_v2 = loader_mod.get_api() if v2_ok else None; print('SDCPP_V2 OK: commit=' + api_v2.commit(), 'devices=' + str(api_v2.list_devices())) if api_v2 is not None else (print('SDCPP_V2 WARN:', loader_mod.probe_error()) if v2_ok is False else None); print('MISSING NODES:', missing) if missing else print('SMOKE OK:', expected); sys.exit(2 if (missing or sd_cards == 0) else 0)"
+        }
 
         $prevPythonPath = $env:PYTHONPATH
         $prevUtf8 = $env:PYTHONUTF8
@@ -832,6 +1204,10 @@ function Invoke-SmokeTest {
             $env:CHAINNER_SMOKE_HOST = $hostPkg
             $env:CHAINNER_SMOKE_EP = $epMod
             $env:CHAINNER_SMOKE_EXPECTED = $expectedCsv
+            $env:CHAINNER_SMOKE_CHECKS = $checksCsv
+            $env:CHAINNER_SMOKE_SYMBOLS = $symbolsCsv
+            $env:CHAINNER_SMOKE_META = $metaJson
+            $env:CHAINNER_SMOKE_VENDOR_META = $vendorMetaJson
 
             Write-LogLine "[SMOKE] Testing addon '$($addon.id)' with $PyExe..."
             $res = Invoke-NativeQuietStderr -Exe $PyExe -Arguments @("-c", $pyCode)
@@ -850,6 +1226,10 @@ function Invoke-SmokeTest {
             Remove-Item Env:CHAINNER_SMOKE_HOST -ErrorAction SilentlyContinue
             Remove-Item Env:CHAINNER_SMOKE_EP -ErrorAction SilentlyContinue
             Remove-Item Env:CHAINNER_SMOKE_EXPECTED -ErrorAction SilentlyContinue
+            Remove-Item Env:CHAINNER_SMOKE_CHECKS -ErrorAction SilentlyContinue
+            Remove-Item Env:CHAINNER_SMOKE_SYMBOLS -ErrorAction SilentlyContinue
+            Remove-Item Env:CHAINNER_SMOKE_META -ErrorAction SilentlyContinue
+            Remove-Item Env:CHAINNER_SMOKE_VENDOR_META -ErrorAction SilentlyContinue
         }
     }
     return $allOk
@@ -936,18 +1316,142 @@ if ($Uninstall) {
         exit 0
     }
     $installed = Get-Content -LiteralPath $InstalledManifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
-    foreach ($relPath in @($installed.installed_paths)) {
-        $safeFull = Assert-SafeRemovalPath -SrcRoot $BackendSrc -RelativePath ([string]$relPath)
-        Remove-InstalledPath -PathToRemove $safeFull
+
+    function Get-SharedLibForAddonMap {
+        $map = @{}
+        if ($PackManifest.PSObject.Properties["shared_libs"] -and $null -ne $PackManifest.shared_libs) {
+            foreach ($lib in @($PackManifest.shared_libs)) {
+                $map[[string]$lib.id] = @()
+                if ($lib.PSObject.Properties["for_addons"] -and $null -ne $lib.for_addons) {
+                    $map[[string]$lib.id] = @($lib.for_addons)
+                }
+            }
+        }
+        return $map
     }
-    Remove-InstalledPath -PathToRemove $InstalledManifestFile
-    Remove-InstalledPath -PathToRemove (Join-Path $NamespaceDir "__init__.py")
-    Remove-InstalledPath -PathToRemove (Join-Path $NamespaceDir "__pycache__")
-    if ((Test-Path -LiteralPath $NamespaceDir -PathType Container) -and -not $DryRun) {
-        $remaining = @(Get-ChildItem -LiteralPath $NamespaceDir -Force)
-        if ($remaining.Count -eq 0) {
-            Remove-Item -LiteralPath $NamespaceDir -Force
-            Write-LogLine "[REMOVED] $NamespaceDir"
+
+    if ($Addons.Count -gt 0) {
+        # Selective uninstall: remove only the requested addons and decrement
+        # shared-lib refcounts, removing shared libs only when unneeded.
+        $addonsState = @{}
+        if ($installed.PSObject.Properties["addons"] -and $null -ne $installed.addons) {
+            foreach ($prop in $installed.addons.PSObject.Properties) {
+                $addonsState[[string]$prop.Name] = $prop.Value
+            }
+        }
+        $sharedState = @{}
+        if ($installed.PSObject.Properties["shared_libs"] -and $null -ne $installed.shared_libs) {
+            foreach ($prop in $installed.shared_libs.PSObject.Properties) {
+                $sharedState[[string]$prop.Name] = $prop.Value
+            }
+        }
+
+        $libMap = Get-SharedLibForAddonMap
+        foreach ($id in $Addons) {
+            $id = [string]$id
+            if (-not $addonsState.ContainsKey($id)) {
+                Write-LogLine "[WARN] Addon '$id' is not recorded as installed; skipping."
+                continue
+            }
+            $entry = $addonsState[$id]
+            foreach ($relPath in @($entry.paths)) {
+                $safeFull = Assert-SafeRemovalPath -SrcRoot $BackendSrc -RelativePath ([string]$relPath)
+                Remove-InstalledPath -PathToRemove $safeFull
+            }
+            foreach ($relPath in @($entry.entrypoints)) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$relPath)) {
+                    $safeFull = Assert-SafeRemovalPath -SrcRoot $BackendSrc -RelativePath ([string]$relPath)
+                    Remove-InstalledPath -PathToRemove $safeFull
+                }
+            }
+            $addonsState.Remove($id)
+            Write-LogLine "[UNINSTALL] Removed addon '$id'."
+        }
+
+        # Recompute shared libs from the remaining installed addons.
+        $remainingIds = @($addonsState.Keys)
+        foreach ($libId in @($sharedState.Keys)) {
+            $dependents = @()
+            if ($libMap.ContainsKey($libId)) {
+                $dependents = @($libMap[$libId] | Where-Object { $remainingIds -contains ([string]$_) })
+            }
+            if ($dependents.Count -eq 0) {
+                $entry = $sharedState[$libId]
+                foreach ($relPath in @($entry.paths)) {
+                    $safeFull = Assert-SafeRemovalPath -SrcRoot $BackendSrc -RelativePath ([string]$relPath)
+                    Remove-InstalledPath -PathToRemove $safeFull
+                }
+                foreach ($relPath in @($entry.entrypoints)) {
+                    if (-not [string]::IsNullOrWhiteSpace([string]$relPath)) {
+                        $safeFull = Assert-SafeRemovalPath -SrcRoot $BackendSrc -RelativePath ([string]$relPath)
+                        Remove-InstalledPath -PathToRemove $safeFull
+                    }
+                }
+                $sharedState.Remove($libId)
+                Write-LogLine "[UNINSTALL] Removed shared lib '$libId' (no dependents)."
+            } else {
+                $sharedState[$libId].dependents = @($dependents)
+            }
+        }
+
+        # Recompute the backwards-compatible flat views.
+        $flatPaths = New-Object System.Collections.Generic.List[string]
+        $flatIds = New-Object System.Collections.Generic.List[string]
+        foreach ($entry in $addonsState.Values) {
+            foreach ($p in @($entry.paths)) { $flatPaths.Add([string]$p) }
+            foreach ($p in @($entry.entrypoints)) { if (-not [string]::IsNullOrWhiteSpace([string]$p)) { $flatPaths.Add([string]$p) } }
+        }
+        foreach ($entry in $sharedState.Values) {
+            foreach ($p in @($entry.paths)) { $flatPaths.Add([string]$p) }
+            foreach ($p in @($entry.entrypoints)) { if (-not [string]::IsNullOrWhiteSpace([string]$p)) { $flatPaths.Add([string]$p) } }
+        }
+        $flatIds = @($addonsState.Keys)
+
+        if ($addonsState.Count -eq 0 -and $sharedState.Count -eq 0) {
+            Remove-InstalledPath -PathToRemove $InstalledManifestFile
+            Remove-InstalledPath -PathToRemove (Join-Path $NamespaceDir "__init__.py")
+            Remove-InstalledPath -PathToRemove (Join-Path $NamespaceDir "__pycache__")
+            if ((Test-Path -LiteralPath $NamespaceDir -PathType Container) -and -not $DryRun) {
+                $remaining = @(Get-ChildItem -LiteralPath $NamespaceDir -Force)
+                if ($remaining.Count -eq 0) {
+                    Remove-Item -LiteralPath $NamespaceDir -Force
+                    Write-LogLine "[REMOVED] $NamespaceDir"
+                }
+            }
+        } else {
+            $record = [ordered]@{
+                managed_by      = "chaiNNer-C-Addons"
+                pack_name       = $PackManifest.pack_name
+                schema_version  = $PackManifest.schema_version
+                mode            = $installed.mode
+                installed_at    = (Get-Date).ToString("o")
+                installed_ids   = @($flatIds)
+                installed_paths = @($flatPaths)
+                addons          = $addonsState
+                shared_libs     = $sharedState
+            }
+            if ($DryRun) {
+                Write-LogLine "[DRY-RUN] Write manifest: $InstalledManifestFile"
+            } else {
+                Write-Utf8NoBom -Path $InstalledManifestFile -Content ($record | ConvertTo-Json -Depth 8)
+                Write-LogLine "[MANIFEST] $InstalledManifestFile (addons: $($flatIds -join ', '))"
+            }
+        }
+    } else {
+        # Full uninstall: remove every managed path, then the namespace if empty.
+        foreach ($relPath in @($installed.installed_paths)) {
+            $safeFull = Assert-SafeRemovalPath -SrcRoot $BackendSrc -RelativePath ([string]$relPath)
+            Remove-InstalledPath -PathToRemove $safeFull
+        }
+        Remove-InstalledPath -PathToRemove $InstalledManifestFile
+        Remove-InstalledPath -PathToRemove (Join-Path $NamespaceDir "__init__.py")
+        Remove-InstalledPath -PathToRemove (Join-Path $NamespaceDir "__pycache__")
+        if ((Test-Path -LiteralPath $NamespaceDir -PathType Container) -and -not $DryRun) {
+            $remaining = @(Get-ChildItem -LiteralPath $NamespaceDir -Force)
+            if ($remaining.Count -eq 0) {
+                Remove-Item -LiteralPath $NamespaceDir -Force
+                Write-LogLine "[REMOVED] $NamespaceDir"
+            }
         }
     }
 
@@ -1008,6 +1512,26 @@ if ($Selected.Count -eq 0) {
 $InstalledPaths = New-Object System.Collections.Generic.List[string]
 $InstalledIds = New-Object System.Collections.Generic.List[string]
 
+# Merge with any existing per-addon / shared-lib state (never wipe other addons).
+$addonsState = @{}
+$sharedState = @{}
+if (Test-Path -LiteralPath $InstalledManifestFile -PathType Leaf) {
+    try {
+        $prevManifest = Get-Content -LiteralPath $InstalledManifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($prevManifest.PSObject.Properties["addons"] -and $null -ne $prevManifest.addons) {
+            foreach ($prop in $prevManifest.addons.PSObject.Properties) {
+                $addonsState[[string]$prop.Name] = $prop.Value
+            }
+        }
+        if ($prevManifest.PSObject.Properties["shared_libs"] -and $null -ne $prevManifest.shared_libs) {
+            foreach ($prop in $prevManifest.shared_libs.PSObject.Properties) {
+                $sharedState[[string]$prop.Name] = $prop.Value
+            }
+        }
+    } catch {
+    }
+}
+
 if (-not $DryRun) {
     New-Item -ItemType Directory -Force -Path $NamespaceDir | Out-Null
     $initPy = Join-Path $NamespaceDir "__init__.py"
@@ -1016,7 +1540,9 @@ if (-not $DryRun) {
     Write-LogLine "[DRY-RUN] Ensure namespace dir: $NamespaceDir"
 }
 
-Install-SharedLibraries -NamespaceRoot $NamespaceDir -TrackedPaths $InstalledPaths
+$selectedIds = @($Selected | ForEach-Object { [string]$_.id })
+$activeIds = @($addonsState.Keys + $selectedIds | Select-Object -Unique)
+Install-SharedLibraries -NamespaceRoot $NamespaceDir -BackendSrc $BackendSrc -TrackedPaths $InstalledPaths -SharedState $sharedState -SelectedIds $activeIds
 
 foreach ($addon in $Selected) {
     $addonId = [string]$addon.id
@@ -1026,6 +1552,9 @@ foreach ($addon in $Selected) {
     if (-not (Test-Path -LiteralPath $srcDir -PathType Container)) {
         throw "Addon '$addonId' source dir missing: $srcDir"
     }
+
+    $addonPaths = New-Object System.Collections.Generic.List[string]
+    $addonEntryPoints = New-Object System.Collections.Generic.List[string]
 
     if ($Mode -eq "junction") {
         if ($DryRun) {
@@ -1039,7 +1568,9 @@ foreach ($addon in $Selected) {
         Copy-CleanPythonTree -SourceDir $srcDir -DestDir $dstDir
         Write-LogLine "[COPIED] $dstDir"
     }
-    $InstalledPaths.Add((Join-Path $Namespace ([string]$addon.target_subpackage)))
+    $relAddon = Join-Path $Namespace ([string]$addon.target_subpackage)
+    $addonPaths.Add($relAddon)
+    $InstalledPaths.Add($relAddon)
 
     # Copy local binaries (e.g., stable-diffusion.dll + ggml*.dll) if present.
     if ($addon.PSObject.Properties["bin_dir"] -and -not [string]::IsNullOrWhiteSpace([string]$addon.bin_dir)) {
@@ -1065,6 +1596,10 @@ foreach ($addon in $Selected) {
         Download-AddonBinaryAsset -Addon $addon -AddonDestDir $dstDir
     }
 
+    # Zero-pip vendoring (vendor_archives + vendor_wheels -> _vendor).
+    Install-VendorAssets -Addon $addon -AddonDestDir $dstDir
+
+    if ($addon.PSObject.Properties["entrypoints"] -and $null -ne $addon.entrypoints) {
     foreach ($ep in @($addon.entrypoints)) {
         $epSrc = Join-Path $RepoRoot ([string]$ep.source)
         $epDst = Join-Path $BackendSrc ([string]$ep.target)
@@ -1081,15 +1616,33 @@ foreach ($addon in $Selected) {
             Copy-Item -LiteralPath $epSrc -Destination $epDst -Force
             Write-LogLine "[ENTRYPOINT] $epDst"
         }
+        $addonEntryPoints.Add([string]$ep.target)
         $InstalledPaths.Add([string]$ep.target)
+    }
     }
 
     if ($InstallPip) {
         Install-OptionalPipPackages -Addon $addon -PyExe $EmbeddedPython
     }
 
+    $addonsState[$addonId] = @{
+        paths       = @($addonPaths)
+        entrypoints = @($addonEntryPoints)
+    }
     $InstalledIds.Add($addonId)
 }
+
+# Recompute the backwards-compatible flat views from the merged state.
+$flatPaths = New-Object System.Collections.Generic.List[string]
+foreach ($entry in $addonsState.Values) {
+    foreach ($p in @($entry.paths)) { $flatPaths.Add([string]$p) }
+    foreach ($p in @($entry.entrypoints)) { if (-not [string]::IsNullOrWhiteSpace([string]$p)) { $flatPaths.Add([string]$p) } }
+}
+foreach ($entry in $sharedState.Values) {
+    foreach ($p in @($entry.paths)) { $flatPaths.Add([string]$p) }
+    foreach ($p in @($entry.entrypoints)) { if (-not [string]::IsNullOrWhiteSpace([string]$p)) { $flatPaths.Add([string]$p) } }
+}
+$flatIds = @($addonsState.Keys)
 
 $record = [ordered]@{
     managed_by      = "chaiNNer-C-Addons"
@@ -1097,16 +1650,18 @@ $record = [ordered]@{
     schema_version  = $PackManifest.schema_version
     mode            = $Mode
     installed_at    = (Get-Date).ToString("o")
-    installed_ids   = @($InstalledIds)
-    installed_paths = @($InstalledPaths)
+    installed_ids   = @($flatIds)
+    installed_paths = @($flatPaths)
+    addons          = $addonsState
+    shared_libs     = $sharedState
 }
 
 if ($DryRun) {
     Write-LogLine "[DRY-RUN] Write manifest: $InstalledManifestFile"
 } else {
-    Write-Utf8NoBom -Path $InstalledManifestFile -Content ($record | ConvertTo-Json -Depth 5)
+    Write-Utf8NoBom -Path $InstalledManifestFile -Content ($record | ConvertTo-Json -Depth 8)
     Write-LogLine "[MANIFEST] $InstalledManifestFile"
-    Write-LogLine "Installed addons: $($InstalledIds -join ', ')"
+    Write-LogLine "Installed addons: $($flatIds -join ', ')"
 }
 
 if ($SmokeTest) {

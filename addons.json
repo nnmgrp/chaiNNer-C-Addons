@@ -13,7 +13,20 @@
       "cards_subpath": "models",
       "bundled_dir": "vendor/spandrel_diff",
       "local_sibling_dir": "../LazySD-Models",
-      "target_subpackage": "spandrel_diff"
+      "target_subpackage": "spandrel_diff",
+      "for_addons": ["sdcpp", "diffsynth"]
+    },
+    {
+      "id": "generative_core",
+      "source_dir": "addons/generative_core/_generative_core",
+      "target_subpackage": "generative_core",
+      "for_addons": ["sdcpp", "diffsynth"],
+      "entrypoints": [
+        {
+          "source": "addons/generative_core/entrypoints/chaiNNer_pytorch/sdcpp_addon.py",
+          "target": "packages/chaiNNer_pytorch/sdcpp_addon.py"
+        }
+      ]
     }
   ],
   "addons": [
@@ -23,16 +36,10 @@
       "status": "ready",
       "enabled_by_default": true,
       "title": "SD.cpp (C API v2) + PyTorch Kandinsky + LoRA + Qwen-Image-2.1",
-      "description": "Автопоиск моделей через spandrel_diff (карточки LazySD-Models), стек LoRA (включая Qwen-Image-2.1-SR), авто-переключение SD.cpp / PyTorch.",
+      "description": "Автопоиск моделей через spandrel_diff, стек LoRA, авто-переключение SD.cpp / PyTorch. Нативные DLL скачиваются отдельно.",
       "source_dir": "addons/sdcpp/_sdcpp_addon",
       "target_subpackage": "sdcpp",
       "bin_dir": "addons/sdcpp/bin",
-      "entrypoints": [
-        {
-          "source": "addons/sdcpp/entrypoints/chaiNNer_pytorch/sdcpp_addon.py",
-          "target": "packages/chaiNNer_pytorch/sdcpp_addon.py"
-        }
-      ],
       "binary_release": {
         "provider": "upstream_sdcpp",
         "upstream_repo": "leejet/stable-diffusion.cpp",
@@ -67,12 +74,65 @@
       }
     },
     {
+      "id": "diffsynth",
+      "stage": 1,
+      "status": "ready",
+      "enabled_by_default": false,
+      "title": "DiffSynth-Studio (Qwen-Image, zero-pip vendored)",
+      "description": "Локальный движок DiffSynth-Studio для safetensors-моделей Qwen-Image. Зависимости распаковываются в _vendor, site-packages не изменяется. Без GGUF и без скачивания моделей.",
+      "source_dir": "addons/diffsynth/_diffsynth_addon",
+      "target_subpackage": "diffsynth",
+      "vendor_archives": [
+        {
+          "id": "diffsynth",
+          "url": "https://github.com/modelscope/DiffSynth-Studio/archive/59e064d03b9ddc3c6eeed71c8c3262a2049c5acf.zip",
+          "extract_subpath": "diffsynth",
+          "target_subdir": "_vendor/diffsynth",
+          "cache_key": "59e064d",
+          "exclude_globs": ["**/entropack/**", "**/__pycache__/**"]
+        }
+      ],
+      "vendor_wheels": [
+        {
+          "filename": "peft-0.22.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/60/f2/107e752b64f5636ff92aed4010bad2448d9dd15d9fcf6c1c01b1075dfd76/peft-0.22.0-py3-none-any.whl",
+          "sha256": "397f09710e3e1b6ad730211468839aa271732b51a50e99d4f44f2a6e8d9a9f0b"
+        },
+        {
+          "filename": "ftfy-6.3.1-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/ab/6e/81d47999aebc1b155f81eca4477a616a70f238a2549848c38983f3c22a82/ftfy-6.3.1-py3-none-any.whl",
+          "sha256": "7c70eb532015cd2f9adb53f101fb6c7945988d023a085d127d1573dc49dd0083"
+        },
+        {
+          "filename": "wcwidth-0.9.5-cp310-abi3-win_amd64.whl",
+          "url": "https://files.pythonhosted.org/packages/4c/f8/f192d5bb1ef6d373ab68e6797480bdc07f43650b8badecf61b96f046b598/wcwidth-0.9.5-cp310-abi3-win_amd64.whl",
+          "sha256": "83392b339571c9f1161a360079229c65099c96801433fb71757ab183ce9742b0"
+        }
+      ],
+      "smoke_test": {
+        "kind": "diffsynth",
+        "vendor_checks": ["peft", "ftfy", "wcwidth", "diffsynth"],
+        "expected_symbols": [
+          "diffsynth.pipelines.qwen_image_21.QwenImage21Pipeline",
+          "diffsynth.diffusion.template.TemplatePipeline"
+        ],
+        "metadata_versions": {
+          "peft": "0.22.0"
+        },
+        "vendor_dist_versions": {
+          "peft": "0.22.0",
+          "ftfy": "6.3.1",
+          "wcwidth": "0.9.5"
+        }
+      }
+    },
+    {
       "id": "spandrel_custom_arches",
       "stage": 2,
       "status": "planned",
       "enabled_by_default": false,
       "title": "Кастомные PyTorch-архитектуры (Spandrel)",
-      "description": "LAWFFT, GateRv2, ConverseDnCNN, UNet, SRResNet, SwinUNet через spandrel.MAIN_REGISTRY без замены апстримного spandrel."
+      "description": "LAWFFT, GateRv2, ConverseDnCNN, UNet, SRResNet, SwinUNet через spandrel.MAIN_REGISTRY без замены аппаратного spandrel."
     },
     {
       "id": "trt_fft_engine",

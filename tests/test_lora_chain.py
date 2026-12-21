@@ -51,6 +51,31 @@ def test_missing_lora_is_rejected(
         add_lora(model, tmp_path / "missing.safetensors", 1.0)
 
 
+def test_gguf_lora_is_accepted_for_sdcpp(
+    make_model: Callable[..., DiffusionModelSpec], tmp_path: Path
+) -> None:
+    """SD.cpp understands GGUF adapters, so the node must not reject them."""
+
+    model = make_model("flux")
+    gguf = tmp_path / "style.gguf"
+    gguf.write_bytes(b"GGUF")
+
+    updated = add_lora(model, gguf, 1.0)
+
+    assert [lora.path for lora in updated.loras] == [gguf]
+
+
+def test_unsupported_lora_suffix_is_rejected(
+    make_model: Callable[..., DiffusionModelSpec], tmp_path: Path
+) -> None:
+    model = make_model("flux")
+    bad = tmp_path / "style.pt"
+    bad.write_bytes(b"x")
+
+    with pytest.raises(ValueError, match="safetensors"):
+        add_lora(model, bad, 1.0)
+
+
 def test_sd_lora_array_preserves_order_and_weights(
     make_model: Callable[..., DiffusionModelSpec],
     make_lora: Callable[..., LoraSpec],

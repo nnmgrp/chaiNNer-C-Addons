@@ -1,70 +1,25 @@
-"""Registration entry point for the isolated SD.cpp / PyTorch plugin.
+"""Backwards-compatible entry point for the SD.cpp / PyTorch engine addon.
 
-Inside chaiNNer the plugin must not register a *new* :class:`api.Package`: the
-server builds ``node_loading.package_loaded`` from its fixed ``PACKAGES`` tuple,
-so an extra package would raise ``KeyError`` when a node fails to load. Instead
-we attach a ``sdcpp`` category to an already registered package (PyTorch first,
-since that is where the loader bridge lives). Imported in isolation (unit
-tests), the plugin registers a standalone package so ``api.registry`` works.
+The canonical package/category registration and node implementations now live in
+the shared :mod:`_generative_core` package (so the DiffSynth engine addon can reuse
+them). This module simply re-exports that registration and loads the thin
+``nodes`` shims, keeping ``import _sdcpp_addon`` working for existing code/tests.
 """
 
 from __future__ import annotations
 
-from api import Category, Package, add_package, registry
-
-DESCRIPTION = (
-    "Stable-diffusion.cpp C API v2 and PyTorch Kandinsky ImageSR nodes with "
-    "immutable LoRA chaining and GGUF architecture probing."
-)
-
-
-def _host_package() -> Package | None:
-    """An already registered chaiNNer package to host our category."""
-
-    packages = list(registry.packages.values())
-    if not packages:
-        return None
-    for preferred in ("chaiNNer_pytorch", "chaiNNer_external"):
-        for package in packages:
-            if package.id == preferred:
-                return package
-    return packages[0]
-
-
-def _register() -> tuple[Package, Category]:
-    host = _host_package()
-    if host is None:
-        package = add_package(
-            __file__,
-            id="sdcpp",
-            name="SD.cpp (C API v2) / PyTorch",
-            description=DESCRIPTION,
-            icon="BsMagic",
-            color="#4b8bbe",
-        )
-        category = package.add_category(
-            "sdcpp", DESCRIPTION, icon="BsMagic", color="#4b8bbe"
-        )
-        category.name = "SD.cpp"
-        return package, category
-
-    for category in host.categories:
-        if category.id == "sdcpp":
-            return host, category
-
-    # The category id is "sdcpp" so server.package_of() can resolve the
-    # "chainner:sdcpp:*" schema ids to this host package; the display name is
-    # set afterwards because add_category() derives the id from the name.
-    category = host.add_category("sdcpp", DESCRIPTION, icon="BsMagic", color="#4b8bbe")
-    category.name = "SD.cpp"
-    return host, category
-
-
-package, category = _register()
-nodes_group = category.add_node_group("SD.cpp / PyTorch")
+try:  # dev / unit-test layout
+    from _generative_core import DESCRIPTION, category, nodes_group, package
+except ImportError:  # installed layout
+    from _chainner_addons.generative_core import (
+        DESCRIPTION,
+        category,
+        nodes_group,
+        package,
+    )
 
 # External packages are not enumerated by the server's package walker, so the
 # node modules must register themselves when this package is imported directly.
 from . import nodes  # noqa: E402,F401
 
-__all__ = ["category", "nodes_group", "package"]
+__all__ = ["DESCRIPTION", "category", "nodes_group", "package", "nodes"]

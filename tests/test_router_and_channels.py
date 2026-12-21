@@ -1,14 +1,25 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable
 
 import numpy as np
 import pytest
-from _sdcpp_addon.abi.c_api_v2 import SD_CANCEL_ALL
+from _sdcpp_addon.abi.c_api_v2 import SD_CANCEL_ALL, SD_STATUS_UNKNOWN_KEY
 from _sdcpp_addon.core.router import choose_backend
-from _sdcpp_addon.core.runner_sdcpp import run_sdcpp
+from _sdcpp_addon.core.runner_sdcpp import (
+    DETAILSCALE_ENV_VAR,
+    MAX_RAM_ENV_VAR,
+    MAX_VRAM_ENV_VAR,
+    RUN_ONCE_ENV_VAR,
+    memory_budgets,
+    resolve_detail_scale_paths,
+    run_once_enabled,
+    run_sdcpp,
+)
 from _sdcpp_addon.core.types import (
     BackendMode,
+    DetailScalePreset,
     DiffusionModelSpec,
     GenerationParams,
     ImageInputMode,
@@ -491,3 +502,264 @@ def test_flux2_klein_routes_qwen_encoder_to_llm_path(
     )
     assert fake_api.ctx_options["llm_path"] == str(llm)
     assert "t5xxl_path" not in fake_api.ctx_options
+
+
+def test_detailscale_presets_auto_pair_with_cfg(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_context: object,
+    fake_api: object,
+    make_model: Callable[..., DiffusionModelSpec],
+) -> None:
+    presets_dir = tmp_path / "presets"
+    presets_dir.mkdir()
+    s10 = presets_dir / "detailscale_s10_f16.safetensors"
+    s50 = presets_dir / "detailscale_s50_f16.safetensors"
+    s90 = presets_dir / "detailscale_s90_f16.safetensors"
+    for p in (s10, s50, s90):
+        p.write_bytes(b"preset")
+    monkeypatch.setenv(DETAILSCALE_ENV_VAR, str(presets_dir))
+
+    qwen = make_model("qwen_image_2_1")
+    image = np.zeros((32, 32, 3), dtype=np.float32)
+
+    # Sharp + CFG > 1.0 -> pos s90, neg s10
+    run_sdcpp(
+        fake_context,
+        qwen,
+        image,
+        GenerationParams(
+            scale=1,
+            cfg_scale=2.0,
+            detail_scale_preset=DetailScalePreset.SHARP,
+        ),
+        api=fake_api,
+    )
+    assert fake_api.image_options["qwen_detail_scale_path"] == str(s90)
+    assert fake_api.image_options["qwen_negative_detail_scale_path"] == str(s10)
+
+    # Sharp + CFG == 1.0 -> pos s90 only (no negative branch)
+    fake_api.image_options.clear()
+    run_sdcpp(
+        fake_context,
+        qwen,
+        image,
+        GenerationParams(
+            scale=1,
+            cfg_scale=1.0,
+            detail_scale_preset=DetailScalePreset.SHARP,
+        ),
+        api=fake_api,
+    )
+    assert fake_api.image_options["qwen_detail_scale_path"] == str(s90)
+    assert "qwen_negative_detail_scale_path" not in fake_api.image_options
+
+    # Custom s90 without explicit negative + CFG > 1 -> auto-pairs sibling s10
+    pos, neg = resolve_detail_scale_paths(
+        qwen,
+        GenerationParams(
+            cfg_scale=2.0,
+            detail_scale_preset=DetailScalePreset.CUSTOM,
+            detail_scale_path=s90,
+        ),
+    )
+    assert pos == s90
+    assert neg == s10
+
+    # Non-Qwen2.1 architecture skips DetailScale cleanly
+    flux = make_model("flux")
+    fake_api.image_options.clear()
+    run_sdcpp(
+        fake_context,
+        flux,
+        image,
+        GenerationParams(
+            scale=1,
+            cfg_scale=2.0,
+            detail_scale_preset=DetailScalePreset.SHARP,
+        ),
+        api=fake_api,
+    )
+    assert "qwen_detail_scale_path" not in fake_api.image_options
+    assert "qwen_negative_detail_scale_path" not in fake_api.image_options
+
+    # Legacy DLL returning UNKNOWN_KEY does not crash
+    orig_try_set = fake_api.try_set_string
+
+    def _legacy_try_set(opt: object, key: str, value: str) -> int:
+        if key in ("qwen_detail_scale_path", "qwen_negative_detail_scale_path"):
+            return SD_STATUS_UNKNOWN_KEY
+        return orig_try_set(opt, key, value)
+
+    monkeypatch.setattr(fake_api, "try_set_string", _legacy_try_set)
+    run_sdcpp(
+        fake_context,
+        qwen,
+        image,
+        GenerationParams(
+            scale=1,
+            cfg_scale=2.0,
+            detail_scale_preset=DetailScalePreset.BALANCED,
+        ),
+        api=fake_api,
+    )
+
+
+def test_unsloth_qwen_image_arch_and_offload_flags(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_context: object,
+    fake_api: object,
+    make_model: Callable[..., DiffusionModelSpec],
+) -> None:
+    presets_dir = tmp_path / "presets"
+    presets_dir.mkdir()
+    for name in ("s10", "s50", "s90"):
+        (presets_dir / f"detailscale_{name}_f16.safetensors").write_bytes(b"preset")
+    monkeypatch.setenv(DETAILSCALE_ENV_VAR, str(presets_dir))
+
+    # Unsloth Qwen-Image-2.1 GGUF reports general.architecture="qwen_image".
+    qwen_unsloth = replace(
+        make_model("qwen_image"),
+        offload_params_to_cpu=True,
+        keep_clip_on_cpu=True,
+    )
+    image = np.zeros((32, 32, 3), dtype=np.float32)
+
+    run_sdcpp(
+        fake_context,
+        qwen_unsloth,
+        image,
+        GenerationParams(
+            scale=1,
+            cfg_scale=2.0,
+            detail_scale_preset=DetailScalePreset.SHARP,
+        ),
+        api=fake_api,
+    )
+
+    assert fake_api.ctx_options["enable_mmap"] is True
+    # `run_once` must stay off: the chaiNNer context is long-lived and cached,
+    # so releasing the components after every run would re-read the weights.
+    assert fake_api.ctx_options["run_once"] is False
+    assert fake_api.ctx_options["eager_load"] is False
+    assert fake_api.ctx_options["disable_prefetch"] is True
+    assert fake_api.ctx_options["params_backend"] == "*=cpu"
+    assert "keep_clip_on_cpu" not in fake_api.ctx_options
+    assert fake_api.image_options["qwen_detail_scale_path"].endswith(
+        "detailscale_s90_f16.safetensors"
+    )
+    assert fake_api.image_options["qwen_negative_detail_scale_path"].endswith(
+        "detailscale_s10_f16.safetensors"
+    )
+
+
+def test_context_keeps_the_model_resident_by_default(
+    fake_context: object,
+    fake_api: object,
+    make_model: Callable[..., DiffusionModelSpec],
+) -> None:
+    """`run_once` must never be enabled implicitly.
+
+    Upstream releases every component after its last use in a generation run
+    when `run_once` is set, so the next run re-reads the weights from disk. The
+    cached `sd_ctx_t` would stop keeping the model resident and every image of
+    a chain (and every tile of a tiled SR) would pay a full model load.
+    """
+
+    image = np.zeros((32, 32, 3), dtype=np.float32)
+    model = make_model("flux")  # keep_clip_on_cpu=True, offload_params_to_cpu=False
+
+    run_sdcpp(fake_context, model, image, GenerationParams(scale=1), api=fake_api)
+
+    assert fake_api.ctx_options["run_once"] is False
+    assert "params_backend" not in fake_api.ctx_options
+
+
+def test_run_once_switch_is_off_by_default_and_env_overridable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(RUN_ONCE_ENV_VAR, raising=False)
+    assert run_once_enabled() is False
+
+    monkeypatch.setenv(RUN_ONCE_ENV_VAR, "1")
+    assert run_once_enabled() is True
+
+    monkeypatch.setenv(RUN_ONCE_ENV_VAR, "off")
+    assert run_once_enabled() is False
+
+
+def test_run_once_env_var_reaches_the_context_options(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_context: object,
+    fake_api: object,
+    make_model: Callable[..., DiffusionModelSpec],
+) -> None:
+    """The upstream behaviour must stay reachable for A/B testing."""
+
+    monkeypatch.setenv(RUN_ONCE_ENV_VAR, "true")
+    image = np.zeros((32, 32, 3), dtype=np.float32)
+    model = make_model("flux")
+
+    run_sdcpp(fake_context, model, image, GenerationParams(scale=1), api=fake_api)
+
+    assert fake_api.ctx_options["run_once"] is True
+
+
+def test_memory_budgets_are_unset_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without explicit budgets upstream plans from the live free memory."""
+
+    monkeypatch.delenv(MAX_VRAM_ENV_VAR, raising=False)
+    monkeypatch.delenv(MAX_RAM_ENV_VAR, raising=False)
+
+    assert memory_budgets() == (None, None)
+
+
+def test_memory_budgets_are_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(MAX_VRAM_ENV_VAR, " 6 ")
+    monkeypatch.setenv(MAX_RAM_ENV_VAR, "10")
+
+    assert memory_budgets() == ("6", "10")
+
+    monkeypatch.setenv(MAX_VRAM_ENV_VAR, "   ")
+    assert memory_budgets() == (None, "10")
+
+
+def test_memory_budgets_reach_the_context_options(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_context: object,
+    fake_api: object,
+    make_model: Callable[..., DiffusionModelSpec],
+) -> None:
+    """The budgets must be handed to SD.cpp verbatim (GiB per device)."""
+
+    monkeypatch.setenv(MAX_VRAM_ENV_VAR, "6")
+    monkeypatch.setenv(MAX_RAM_ENV_VAR, "10")
+    image = np.zeros((32, 32, 3), dtype=np.float32)
+    model = make_model("flux")
+
+    run_sdcpp(fake_context, model, image, GenerationParams(scale=1), api=fake_api)
+
+    assert fake_api.ctx_options["max_vram"] == "6"
+    assert fake_api.ctx_options["max_ram"] == "10"
+
+
+def test_context_has_no_memory_budgets_without_the_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_context: object,
+    fake_api: object,
+    make_model: Callable[..., DiffusionModelSpec],
+) -> None:
+    monkeypatch.delenv(MAX_VRAM_ENV_VAR, raising=False)
+    monkeypatch.delenv(MAX_RAM_ENV_VAR, raising=False)
+    image = np.zeros((32, 32, 3), dtype=np.float32)
+    model = make_model("flux")
+
+    run_sdcpp(fake_context, model, image, GenerationParams(scale=1), api=fake_api)
+
+    assert "max_vram" not in fake_api.ctx_options
+    assert "max_ram" not in fake_api.ctx_options

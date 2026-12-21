@@ -16,5 +16,9 @@ addons/sdcpp/bin/*.so
 addons/sdcpp/bin/*.dylib
 !addons/sdcpp/bin/.gitkeep
 
+# Keep large precomputed DetailScale-SR preset weights out of git.
+addons/sdcpp/presets/**/*.safetensors
+addons/sdcpp/_sdcpp_addon/presets/**/*.safetensors
+
 # Vendored shared libraries bundled only in release zips.
 vendor/

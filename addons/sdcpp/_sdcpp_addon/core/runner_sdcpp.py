@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -34,9 +36,38 @@ from .cache import (
     sd_context_key,
 )
 from .lora import build_sd_loras, validate_lora_stack
-from .types import DiffusionModelSpec, GenerationParams, ImageInputMode
+from .types import (
+    DetailScalePreset,
+    DiffusionModelSpec,
+    GenerationParams,
+    ImageInputMode,
+)
 
 _FALLBACK_UNKNOWN_STATUSES = (SD_STATUS_UNKNOWN_KEY, SD_STATUS_UNSUPPORTED)
+DETAILSCALE_ENV_VAR = "CHAINNER_SDCPP_DETAILSCALE_DIR"
+RUN_ONCE_ENV_VAR = "CHAINNER_SDCPP_RUN_ONCE"
+MAX_VRAM_ENV_VAR = "CHAINNER_SDCPP_MAX_VRAM"
+MAX_RAM_ENV_VAR = "CHAINNER_SDCPP_MAX_RAM"
+_DETAILSCALE_ARCHES = frozenset({"qwen_image_2_1", "qwen_image"})
+_DETAILSCALE_PRESET_PAIRS: dict[DetailScalePreset, tuple[str, str]] = {
+    DetailScalePreset.SHARP: (
+        "detailscale_s90_f16.safetensors",
+        "detailscale_s10_f16.safetensors",
+    ),
+    DetailScalePreset.BALANCED: (
+        "detailscale_s50_f16.safetensors",
+        "detailscale_s50_f16.safetensors",
+    ),
+    DetailScalePreset.SOFT: (
+        "detailscale_s10_f16.safetensors",
+        "detailscale_s90_f16.safetensors",
+    ),
+}
+_DETAILSCALE_COMPLEMENT_NAMES: dict[str, str] = {
+    "detailscale_s90_f16.safetensors": "detailscale_s10_f16.safetensors",
+    "detailscale_s10_f16.safetensors": "detailscale_s90_f16.safetensors",
+    "detailscale_s50_f16.safetensors": "detailscale_s50_f16.safetensors",
+}
 
 _SPLIT_LLM_ARCHES = frozenset(
     {
@@ -78,6 +109,64 @@ def _warn_legacy_keys(keep_clip_on_cpu: bool) -> None:
         "the requested value (%s) was not applied.",
         keep_clip_on_cpu,
     )
+
+
+@lru_cache(maxsize=4)
+def _warn_detailscale_non_qwen(architecture: str) -> None:
+    logger.warning(
+        "DetailScale-SR пресет предназначен только для `qwen_image_2_1` "
+        "(текущая архитектура: `%s`) — параметр пропущен.",
+        architecture,
+    )
+
+
+@lru_cache(maxsize=2)
+def _warn_detailscale_unsupported() -> None:
+    logger.warning(
+        "Текущая сборка stable-diffusion.dll не поддерживает ключи "
+        "`qwen_detail_scale_path` / `qwen_negative_detail_scale_path`; "
+        "пресет DetailScale-SR не применён."
+    )
+
+
+def run_once_enabled() -> bool:
+    """Whether upstream should release the model components after every run.
+
+    Upstream's ``run_once`` makes each generation call release every component
+    after its last use, so the next call re-reads the weights from disk. That
+    is the CLI default (one command, one context) and it is wrong for a
+    long-lived chaiNNer context: the model must stay resident between nodes.
+
+    The environment variable exists so the upstream behaviour can be A/B tested
+    on a live machine without touching the code.
+    """
+
+    raw = os.environ.get(RUN_ONCE_ENV_VAR, "")
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def memory_budgets() -> tuple[str | None, str | None]:
+    """Explicit SD.cpp memory budgets in GiB (``max_vram``, ``max_ram``).
+
+    Upstream leaves both unset (``0``), which makes it size the residency plan
+    from the *live* free memory of the machine at the moment the context is
+    created. On a busy machine that plan fits neither into VRAM nor into RAM:
+    the model manager reports ``RAM graph capacity exceeded ... 0 bytes
+    available`` and either fails the generation with ``OUT_OF_MEMORY`` or
+    blocks inside the execution engine without returning. Explicit budgets make
+    the plan deterministic instead of dependent on what else runs on the box.
+
+    The values are passed to SD.cpp verbatim (GiB per device), e.g.
+    ``CHAINNER_SDCPP_MAX_VRAM=6`` and ``CHAINNER_SDCPP_MAX_RAM=10`` were
+    verified on an RTX 5060 Ti 16 GB with Qwen-Image-2.1 (DiT 4005 MiB +
+    TE 5523 MiB + VAE 644 MiB).
+    """
+
+    def _read(name: str) -> str | None:
+        raw = os.environ.get(name, "").strip()
+        return raw or None
+
+    return _read(MAX_VRAM_ENV_VAR), _read(MAX_RAM_ENV_VAR)
 
 
 # --------------------------------------------------------------------- pixels
@@ -211,7 +300,43 @@ def _set_ctx_options(api: CApiV2, opt: object, model: DiffusionModelSpec) -> Non
 
     _set_key(api, opt, "int", "n_threads", max(1, os.cpu_count() or 4))
     _set_key(api, opt, "bool", "flash_attn", model.flash_attention)
-    _set_key(api, opt, "bool", "run_once", False)
+
+    # Modern DGL/Residency builds (0915ceb+) replace `keep_clip_on_cpu` and
+    # simple offload flags with `enable_mmap`, `params_backend` and
+    # `disable_prefetch`.
+    mmap_status = _try_set(api, opt, "bool", "enable_mmap", True)
+    modern_memory_api = mmap_status == SD_STATUS_OK
+    if mmap_status not in (SD_STATUS_OK, *_FALLBACK_UNKNOWN_STATUSES):
+        raise SdCppError(mmap_status, f"key `enable_mmap`: {api.last_error()}")
+
+    # `run_once` makes upstream release every component after its last use in a
+    # generation run, so the *next* run re-reads the weights from disk. A
+    # chaiNNer context is long-lived and cached across nodes, therefore the
+    # model must stay resident: `run_once` is off unless it is explicitly
+    # requested via the environment variable. (The upstream CLI default is `on`,
+    # but the CLI runs a single command and never reuses a context, so its
+    # default does not apply to a server.)
+    run_once = run_once_enabled()
+    _set_key(api, opt, "bool", "run_once", run_once)
+    logger.info("SD.cpp: run_once=%s (model stays resident between runs)", run_once)
+
+    # Explicit memory budgets. Without them upstream derives the residency plan
+    # from the live free memory, and on a busy machine the plan fits nowhere:
+    # "RAM graph capacity exceeded ... 0 bytes available" followed either by
+    # OUT_OF_MEMORY or by a silent block inside the execution engine.
+    max_vram, max_ram = memory_budgets()
+    for key, value in (("max_vram", max_vram), ("max_ram", max_ram)):
+        if not value:
+            continue
+        status = _try_set(api, opt, "string", key, value)
+        if status not in (SD_STATUS_OK, *_FALLBACK_UNKNOWN_STATUSES):
+            raise SdCppError(status, f"key `{key}`: {api.last_error()}")
+    if max_vram or max_ram:
+        logger.info(
+            "SD.cpp: memory budgets max_vram=%s max_ram=%s (GiB)",
+            max_vram or "auto",
+            max_ram or "auto",
+        )
 
     # The TZ used `vae_tiling` as a context key. Modern builds expose it on
     # image/video options, so this attempt is best-effort; the real assignment
@@ -221,16 +346,28 @@ def _set_ctx_options(api: CApiV2, opt: object, model: DiffusionModelSpec) -> Non
         raise SdCppError(tiling_status, f"key `vae_tiling`: {api.last_error()}")
 
     if model.offload_params_to_cpu:
-        # The dedicated ``offload_params_to_cpu`` key no longer exists.
         _set_key(api, opt, "bool", "eager_load", False)
+        prefetch_status = _try_set(api, opt, "bool", "disable_prefetch", True)
+        if prefetch_status not in (SD_STATUS_OK, *_FALLBACK_UNKNOWN_STATUSES):
+            raise SdCppError(
+                prefetch_status, f"key `disable_prefetch`: {api.last_error()}"
+            )
+        # Same mapping as upstream's `--offload-params-to-cpu`: keep the
+        # parameters in RAM (`*=cpu`) instead of pinning them to the GPU. A
+        # non-empty `params_backend` disables upstream's `auto_fit`, which is
+        # what we want here because the placement is explicit.
+        pb_status = _try_set(api, opt, "string", "params_backend", "*=cpu")
+        if pb_status not in (SD_STATUS_OK, *_FALLBACK_UNKNOWN_STATUSES):
+            raise SdCppError(pb_status, f"key `params_backend`: {api.last_error()}")
 
-    # Some v2 builds still expose this key; on those that do not, report once
-    # that the requested value could not be applied instead of ignoring it.
-    keep_status = _try_set(api, opt, "bool", "keep_clip_on_cpu", model.keep_clip_on_cpu)
-    if keep_status in _FALLBACK_UNKNOWN_STATUSES:
-        _warn_legacy_keys(model.keep_clip_on_cpu)
-    elif keep_status != SD_STATUS_OK:
-        raise SdCppError(keep_status, f"key `keep_clip_on_cpu`: {api.last_error()}")
+    if not modern_memory_api:
+        keep_status = _try_set(
+            api, opt, "bool", "keep_clip_on_cpu", model.keep_clip_on_cpu
+        )
+        if keep_status in _FALLBACK_UNKNOWN_STATUSES:
+            _warn_legacy_keys(model.keep_clip_on_cpu)
+        elif keep_status != SD_STATUS_OK:
+            raise SdCppError(keep_status, f"key `keep_clip_on_cpu`: {api.last_error()}")
 
 
 def _set_vae_tiling_on_image(api: CApiV2, opt: object, enabled: bool) -> None:
@@ -239,6 +376,161 @@ def _set_vae_tiling_on_image(api: CApiV2, opt: object, enabled: bool) -> None:
     status = _try_set(api, opt, "bool", "vae_tiling.enabled", enabled)
     if status not in (SD_STATUS_OK, SD_STATUS_UNKNOWN_KEY):
         raise SdCppError(status, f"key `vae_tiling.enabled`: {api.last_error()}")
+
+
+def _detail_scale_search_dirs(model: DiffusionModelSpec) -> list[Path]:
+    dirs: list[Path] = []
+    env_dir = os.environ.get(DETAILSCALE_ENV_VAR)
+    if env_dir:
+        dirs.append(Path(env_dir))
+
+    package_root = Path(__file__).resolve().parents[1]
+    project_root = Path(__file__).resolve().parents[2]
+    dirs.extend(
+        [
+            package_root / "presets" / "detailscale",
+            package_root / "presets",
+            project_root / "presets" / "detailscale",
+            project_root / "presets",
+        ]
+    )
+    for lora in model.active_loras:
+        parent = lora.path.parent
+        dirs.extend([parent, parent / "presets", parent / "detailscale"])
+
+    model_dir = model.display_dir
+    dirs.extend([model_dir, model_dir / "presets", model_dir / "detailscale"])
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for folder in dirs:
+        key = str(folder).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(folder)
+    return unique
+
+
+def _find_detail_scale_file(
+    filename: str,
+    model: DiffusionModelSpec,
+    *,
+    preferred_dir: Path | None = None,
+) -> Path | None:
+    search_dirs: list[Path] = []
+    if preferred_dir is not None:
+        search_dirs.append(preferred_dir)
+    search_dirs.extend(_detail_scale_search_dirs(model))
+    for folder in search_dirs:
+        candidate = folder / filename
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def resolve_detail_scale_paths(
+    model: DiffusionModelSpec,
+    params: GenerationParams,
+) -> tuple[Path | None, Path | None]:
+    """Resolve (positive, negative) DetailScale-SR KV preset files for Qwen 2.1."""
+
+    preset = DetailScalePreset(params.detail_scale_preset)
+    if preset == DetailScalePreset.OFF and params.detail_scale_path is None:
+        return None, None
+
+    architecture = (model.architecture or "").lower()
+    if architecture and architecture not in _DETAILSCALE_ARCHES:
+        _warn_detailscale_non_qwen(architecture)
+        return None, None
+
+    needs_negative = float(params.cfg_scale) > 1.0
+
+    if preset == DetailScalePreset.CUSTOM or (
+        preset == DetailScalePreset.OFF and params.detail_scale_path is not None
+    ):
+        pos_path = params.detail_scale_path
+        if pos_path is None:
+            logger.warning(
+                "Выбран режим DetailScale Custom, но файл позитивного пресета "
+                "не указан — генерация пойдёт без DetailScale."
+            )
+            return None, None
+        if not pos_path.is_file():
+            raise FileNotFoundError(
+                f"Файл пресета DetailScale-SR не найден: {pos_path}"
+            )
+        neg_path: Path | None = None
+        if needs_negative:
+            if params.negative_detail_scale_path is not None:
+                if not params.negative_detail_scale_path.is_file():
+                    raise FileNotFoundError(
+                        "Файл негативного пресета DetailScale-SR не найден: "
+                        f"{params.negative_detail_scale_path}"
+                    )
+                neg_path = params.negative_detail_scale_path
+            else:
+                comp_name = _DETAILSCALE_COMPLEMENT_NAMES.get(pos_path.name.lower())
+                if comp_name:
+                    candidate = pos_path.parent / comp_name
+                    if candidate.is_file():
+                        neg_path = candidate
+        return pos_path, neg_path
+
+    pos_name, neg_name = _DETAILSCALE_PRESET_PAIRS[preset]
+    pos_path = _find_detail_scale_file(pos_name, model)
+    if pos_path is None:
+        default_dir = Path(__file__).resolve().parents[1] / "presets" / "detailscale"
+        raise FileNotFoundError(
+            f"Пресет DetailScale-SR `{pos_name}` не найден. "
+            f"Положите `detailscale_s10/s50/s90_f16.safetensors` в `{default_dir}` "
+            f"или задайте переменную `{DETAILSCALE_ENV_VAR}`."
+        )
+
+    neg_path = None
+    if needs_negative:
+        neg_path = _find_detail_scale_file(
+            neg_name, model, preferred_dir=pos_path.parent
+        )
+        if neg_path is None:
+            logger.warning(
+                "Комплементарный негативный пресет DetailScale-SR `%s` не найден "
+                "(CFG=%.2f); негативная ветка пойдёт без шаблона.",
+                neg_name,
+                params.cfg_scale,
+            )
+    return pos_path, neg_path
+
+
+def _set_detail_scale_on_image(
+    api: CApiV2,
+    opt: object,
+    pos_path: Path | None,
+    neg_path: Path | None,
+) -> None:
+    """Pass DetailScale-SR preset paths to sd.cpp v2; tolerate older DLLs."""
+
+    if pos_path is not None:
+        status = _try_set(api, opt, "string", "qwen_detail_scale_path", str(pos_path))
+        if status in _FALLBACK_UNKNOWN_STATUSES:
+            _warn_detailscale_unsupported()
+            return
+        if status != SD_STATUS_OK:
+            raise SdCppError(
+                status, f"key `qwen_detail_scale_path`: {api.last_error()}"
+            )
+
+    if neg_path is not None:
+        status = _try_set(
+            api, opt, "string", "qwen_negative_detail_scale_path", str(neg_path)
+        )
+        if status in _FALLBACK_UNKNOWN_STATUSES:
+            _warn_detailscale_unsupported()
+            return
+        if status != SD_STATUS_OK:
+            raise SdCppError(
+                status,
+                f"key `qwen_negative_detail_scale_path`: {api.last_error()}",
+            )
 
 
 def _resolve_image_input_mode(
@@ -374,6 +666,9 @@ def _generate_tile(
     out_width: int,
     out_height: int,
     params: GenerationParams,
+    *,
+    detail_pos: Path | None = None,
+    detail_neg: Path | None = None,
 ) -> np.ndarray:
     input_mode = _resolve_image_input_mode(model, params)
     if input_mode == ImageInputMode.REF_IMAGE:
@@ -393,6 +688,7 @@ def _generate_tile(
             api, opt, params, gen_width, gen_height, input_mode=input_mode
         )
         _set_vae_tiling_on_image(api, opt, model.vae_tiling)
+        _set_detail_scale_on_image(api, opt, detail_pos, detail_neg)
 
         init_tensor = api.tensor_create_u8(input_rgb)
         if input_mode == ImageInputMode.REF_IMAGE:
@@ -476,11 +772,20 @@ def run_sdcpp(
     out_width = source_width * scale
     out_height = source_height * scale
 
+    detail_pos, detail_neg = resolve_detail_scale_paths(model, params)
+    if detail_pos is not None:
+        logger.info(
+            "DetailScale-SR active: pos=%s neg=%s",
+            detail_pos.name,
+            detail_neg.name if detail_neg is not None else "none",
+        )
+
     key = sd_context_key(model, backend_device_key=str(settings.device))
 
     def create() -> CachedSdContext:
         return _create_cached_context(api, model)
 
+    output: np.ndarray | None = None
     with lease_sd_context(context, key, create, reuse=reuse) as cached:
         state = _ProgressState()
         callback = _install_progress(api, cached, context, state)
@@ -497,6 +802,15 @@ def run_sdcpp(
             accumulator = np.zeros((out_height, out_width, 3), dtype=np.float32)
             weights = np.zeros((out_height, out_width, 1), dtype=np.float32)
 
+            if total > 1:
+                logger.info(
+                    "SD.cpp: tiled mode: %d tile(s) of %dpx, output %dx%d",
+                    total,
+                    tile,
+                    out_width,
+                    out_height,
+                )
+
             done = 0
             for y0, y1 in ys:
                 for x0, x1 in xs:
@@ -512,6 +826,7 @@ def run_sdcpp(
                     out_w = crop_w * scale
                     out_h = crop_h * scale
 
+                    tile_started = time.perf_counter()
                     tile_bgr = _generate_tile(
                         api,
                         cached,
@@ -524,6 +839,8 @@ def run_sdcpp(
                         out_w,
                         out_h,
                         params,
+                        detail_pos=detail_pos,
+                        detail_neg=detail_neg,
                     )
 
                     dst_y = y0 * scale
@@ -534,18 +851,40 @@ def run_sdcpp(
                     )
                     weights[dst_y : dst_y + out_h, dst_x : dst_x + out_w] += window
                     done += 1
+                    if total > 1:
+                        logger.info(
+                            "SD.cpp: tile %d/%d done in %.1fs",
+                            done,
+                            total,
+                            time.perf_counter() - tile_started,
+                        )
 
+            logger.info(
+                "SD.cpp: all %d tile(s) generated, blending the accumulator", total
+            )
             context.set_progress(1.0)
             weights = np.maximum(weights, 1e-8)
-            return np.ascontiguousarray(
+            output = np.ascontiguousarray(
                 np.clip(accumulator / weights, 0.0, 1.0), dtype=np.float32
             )
         finally:
+            # Markers around the cleanup: the native callback reset is the last
+            # thing that runs after the final tile, so the log tells us exactly
+            # where a run got stuck.
+            logger.info("SD.cpp: resetting the progress callback")
             _remove_progress(api, cached, callback)
+            logger.info("SD.cpp: progress callback reset")
+
+    logger.info("SD.cpp: context lease released, run finished")
+    assert output is not None
+    return output
 
 
 __all__ = [
+    "RUN_ONCE_ENV_VAR",
     "bgr_float_to_rgb_u8",
+    "resolve_detail_scale_paths",
     "rgb_u8_to_bgr_float",
+    "run_once_enabled",
     "run_sdcpp",
 ]

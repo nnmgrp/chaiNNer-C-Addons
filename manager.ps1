@@ -532,6 +532,8 @@ foreach ($addon in @($PackManifest.addons)) {
     [System.Windows.Controls.Grid]::SetColumn($chk, 0)
     [void]$grid.Children.Add($chk)
     $addonCheckboxes[$id] = $chk
+    $chk.Add_Checked({ Update-OptionsAvailability })
+    $chk.Add_Unchecked({ Update-OptionsAvailability })
 
     $badge = New-Object System.Windows.Controls.TextBlock
     $badge.Text = if ($isReady) { "" } else { "В планах" }
@@ -567,6 +569,8 @@ foreach ($addon in @($PackManifest.addons)) {
 $script:IsBusy = $false
 $script:CurrentRunner = $null
 $script:LastCompatOk = $true
+$script:AllowBinary = $true
+$script:AllowPip = $true
 
 function Append-Log {
     param([string]$Line)
@@ -590,12 +594,68 @@ function Get-SelectedSdCppBackend {
     return "cuda12"
 }
 
+function Get-SelectedAddonDefs {
+    $defs = @()
+    foreach ($entry in $addonCheckboxes.GetEnumerator()) {
+        if ($entry.Value.IsEnabled -and ($entry.Value.IsChecked -eq $true)) {
+            $id = [string]$entry.Key
+            $match = $PackManifest.addons | Where-Object { [string]$_.id -eq $id }
+            if ($match) { $defs += $match }
+        }
+    }
+    return $defs
+}
+
+function Update-OptionsAvailability {
+    <#
+    .SYNOPSIS
+        Enable the SD.cpp DLL controls only when a selected ready addon ships a
+        binary_release, and the optional-pip control only when a selected addon
+        declares optional_pip. Keeps the UI honest per-addon (e.g. DiffSynth-only
+        installs never touch site-packages or download SD.cpp DLLs).
+    #>
+    $selected = @(Get-SelectedAddonDefs)
+    $allowBinary = $false
+    $allowPip = $false
+    foreach ($addon in $selected) {
+        if ($addon.PSObject.Properties["binary_release"] -and $null -ne $addon.binary_release) {
+            $allowBinary = $true
+        }
+        if ($addon.PSObject.Properties["optional_pip"] -and $null -ne $addon.optional_pip -and @($addon.optional_pip).Count -gt 0) {
+            $allowPip = $true
+        }
+    }
+    $script:AllowBinary = $allowBinary
+    $script:AllowPip = $allowPip
+
+    if ($null -ne $chkDownloadBin) {
+        $chkDownloadBin.IsEnabled = (-not $script:IsBusy) -and $allowBinary
+    }
+    if ($null -ne $cmbSdCppBackend) {
+        $cmbSdCppBackend.IsEnabled = (-not $script:IsBusy) -and $allowBinary
+    }
+    if ($null -ne $chkPip) {
+        $chkPip.IsEnabled = (-not $script:IsBusy) -and $allowPip
+        $chkPip.Content = "Установить опциональные Python-пакеты (optional_pip, например Kandinsky ImageSR). DiffSynth-Studio ставит зависимости в _vendor и НЕ трогает site-packages."
+    }
+
+    if ($null -ne $btnInstall) {
+        if ($selected.Count -le 1) {
+            $btnInstall.Content = "Установить / Обновить"
+        } else {
+            $btnInstall.Content = "Установить / Обновить ($($selected.Count))"
+        }
+    }
+}
+
 function Set-BusyState {
     param([bool]$Busy)
     $script:IsBusy = $Busy
     $btnBrowse.IsEnabled = -not $Busy
     $txtTarget.IsEnabled = -not $Busy
-    $cmbSdCppBackend.IsEnabled = -not $Busy
+    $cmbSdCppBackend.IsEnabled = (-not $Busy) -and $script:AllowBinary
+    $chkDownloadBin.IsEnabled = (-not $Busy) -and $script:AllowBinary
+    $chkPip.IsEnabled = (-not $Busy) -and $script:AllowPip
     $valid = Test-ChaiNNerFolder $txtTarget.Text.Trim()
     $btnInstall.IsEnabled = (-not $Busy) -and $valid -and $script:LastCompatOk
     $btnVerify.IsEnabled = (-not $Busy) -and $valid
@@ -765,14 +825,15 @@ $btnInstall.Add_Click({
     $selectedBackend = Get-SelectedSdCppBackend
     Save-LastTarget -Folder $folder -Backend $selectedBackend
     $argsList = @("-Target", "`"$folder`"", "-Addons", ($selectedIds -join ","))
-    if ($chkPip.IsChecked -eq $true) { $argsList += "-InstallPip" }
-    if ($chkDownloadBin.IsChecked -eq $true) {
+    if ($script:AllowPip -and ($chkPip.IsChecked -eq $true)) { $argsList += "-InstallPip" }
+    if ($script:AllowBinary -and ($chkDownloadBin.IsChecked -eq $true)) {
         $argsList += "-DownloadBinaries"
         $argsList += "-SdCppBackend"
         $argsList += $selectedBackend
     }
     if ($chkSmoke.IsChecked -eq $true) { $argsList += "-SmokeTest" }
-    Invoke-InstallerAsync -Arguments $argsList -ActionLabel "Установка аддонов ($($selectedIds -join ', '), SD.cpp: $selectedBackend)"
+    $backendLabel = if ($script:AllowBinary) { ", SD.cpp: $selectedBackend" } else { "" }
+    Invoke-InstallerAsync -Arguments $argsList -ActionLabel "Установка аддонов ($($selectedIds -join ', ')$backendLabel)"
 })
 
 $btnVerify.Add_Click({
@@ -837,6 +898,7 @@ if (-not [string]::IsNullOrWhiteSpace($initialTarget)) {
     $txtTarget.Text = $initialTarget
 }
 Refresh-TargetStatus
+Update-OptionsAvailability
 $txtLog.AppendText("Менеджер готов. Лог: $ManagerLogFile`r`n")
 
 if ($CheckOnly) {

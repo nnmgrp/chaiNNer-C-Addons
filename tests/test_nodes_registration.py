@@ -108,6 +108,15 @@ def test_process_output_scales_with_scale_input() -> None:
     assert by_label["Preset"].default == "model_card"
     assert "Prompt Preset" in by_label
     assert by_label["Prompt Preset"].default == "custom"
+    assert "DetailScale-SR (Qwen 2.1)" in by_label
+    assert by_label["DetailScale-SR (Qwen 2.1)"].default == "off"
+    for label in (
+        "DetailScale Positive (.safetensors)",
+        "DetailScale Negative (CFG > 1, optional)",
+    ):
+        assert label in by_label
+        assert by_label[label].optional is True
+        assert by_label[label].enforce_(None) is None
     assert process_node.outputs[0].channels == 3
     output_type = str(process_node.outputs[0].output_type)
     assert "Input0.width * Input3" in output_type
@@ -145,3 +154,45 @@ def test_registered_backend_matches_environment() -> None:
         assert "sdcpp" in values
     else:
         assert "sdcpp" not in values
+
+
+def test_backend_hides_diffsynth_without_vendor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(process_image_module, "HAS_SDCPP_V2", True)
+    monkeypatch.setattr(process_image_module, "HAS_DIFFSYNTH", False)
+    monkeypatch.setattr(process_image_module, "HAS_PYTORCH", True)
+
+    values = {option["value"] for option in make_backend_input().options}
+    assert "diffsynth" not in values
+    assert values == {"auto", "sdcpp", "pytorch"}
+
+
+def test_backend_shows_diffsynth_with_vendor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(process_image_module, "HAS_SDCPP_V2", True)
+    monkeypatch.setattr(process_image_module, "HAS_DIFFSYNTH", True)
+    monkeypatch.setattr(process_image_module, "HAS_PYTORCH", True)
+
+    values = {option["value"] for option in make_backend_input().options}
+    assert values == {"auto", "sdcpp", "diffsynth", "pytorch"}
+
+
+def test_diffsynth_inputs_are_appended_after_sd_cpp_indices() -> None:
+    process_node = registry.get_node("chainner:sdcpp:process_image")
+    # Inputs [0..18] keep their historical meaning; DiffSynth controls come last.
+    assert process_node.inputs[0].label == "Image"
+    assert process_node.inputs[1].label == "Model"
+    assert process_node.inputs[2].label == "Backend"
+    assert process_node.inputs[3].label == "Scale"
+    labels = [item.label for item in process_node.inputs]
+    assert "Precision (DiffSynth)" in labels
+    assert "KV Cache (DiffSynth)" in labels
+    assert "VRAM Limit GB (DiffSynth, 0 = Auto)" in labels
+    # The DiffSynth controls are the final three inputs.
+    assert labels[-3:] == [
+        "Precision (DiffSynth)",
+        "KV Cache (DiffSynth)",
+        "VRAM Limit GB (DiffSynth, 0 = Auto)",
+    ]
