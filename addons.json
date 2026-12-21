@@ -155,6 +155,30 @@
       }
     },
     {
+      "id": "smart_spritesheet",
+      "stage": 1,
+      "status": "ready",
+      "enabled_by_default": false,
+      "title": "Smart Spritesheet (C++20, Split / Merge)",
+      "description": "Чистый C++20 (smart_spritesheet.dll, без внешних зависимостей): авто-подгон любого размера под сетку 2×2 / 3×3 / Custom (Pad / Resize / Crop), перекрытие с плавной cosine-склейкой и авто-восстановление исходного размера после 1×/2×/4× апскейла.",
+      "source_dir": "addons/smart_spritesheet/_smart_spritesheet_addon",
+      "target_subpackage": "smart_spritesheet",
+      "entrypoints": [
+        {
+          "source": "addons/smart_spritesheet/entrypoints/chaiNNer_standard/smart_spritesheet_addon.py",
+          "target": "packages/chaiNNer_standard/smart_spritesheet_addon.py"
+        }
+      ],
+      "smoke_test": {
+        "host_package": "packages.chaiNNer_standard",
+        "entrypoint_module": "packages.chaiNNer_standard.smart_spritesheet_addon",
+        "expected_nodes": [
+          "chainner:addons:smart_spritesheet_split",
+          "chainner:addons:smart_spritesheet_merge"
+        ]
+      }
+    },
+    {
       "id": "spandrel_custom_arches",
       "stage": 2,
       "status": "planned",

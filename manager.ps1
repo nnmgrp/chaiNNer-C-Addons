@@ -378,8 +378,17 @@ function New-Brush {
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <TextBlock Grid.Row="0" Text="2. Выберите аддоны (из addons.json)"
-                           FontWeight="SemiBold" Foreground="#CFD6E6" Margin="0,0,0,10"/>
+                <Grid Grid.Row="0" Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="2. Выберите аддоны (из addons.json)"
+                               FontWeight="SemiBold" Foreground="#CFD6E6" VerticalAlignment="Center"/>
+                    <Button x:Name="BtnSelectAll" Grid.Column="1" Content="Выбрать все" Padding="8,3" FontSize="11.5" Margin="0,0,6,0"/>
+                    <Button x:Name="BtnSelectNone" Grid.Column="2" Content="Снять все" Padding="8,3" FontSize="11.5"/>
+                </Grid>
 
                 <ScrollViewer Grid.Row="1"
                               VerticalScrollBarVisibility="Auto"
@@ -421,6 +430,7 @@ function New-Brush {
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
@@ -428,12 +438,13 @@ function New-Brush {
 
             <Button x:Name="BtnInstall" Grid.Column="0" Style="{StaticResource PrimaryButton}"
                     Content="Установить / Обновить" Margin="0,0,8,0" MinWidth="175"/>
-            <Button x:Name="BtnVerify" Grid.Column="1" Content="Проверить" Margin="0,0,8,0" MinWidth="105"/>
-            <Button x:Name="BtnUninstall" Grid.Column="2" Content="Удалить аддоны" Margin="0,0,8,0" MinWidth="130"/>
-            <Button x:Name="BtnCancel" Grid.Column="3" Style="{StaticResource DangerButton}"
+            <Button x:Name="BtnVerify" Grid.Column="1" Content="Проверить" Margin="0,0,8,0" MinWidth="96"/>
+            <Button x:Name="BtnUninstall" Grid.Column="2" Content="Удалить выбранные" Margin="0,0,8,0" MinWidth="135"/>
+            <Button x:Name="BtnUninstallAll" Grid.Column="3" Content="Удалить все" Margin="0,0,8,0" MinWidth="96"/>
+            <Button x:Name="BtnCancel" Grid.Column="4" Style="{StaticResource DangerButton}"
                     Content="Отмена" Margin="0,0,8,0" MinWidth="85" Visibility="Collapsed"/>
-            <Button x:Name="BtnOpenLog" Grid.Column="5" Content="Открыть лог" Margin="0,0,8,0" MinWidth="105"/>
-            <Button x:Name="BtnReleases" Grid.Column="6" Content="Releases" MinWidth="90"/>
+            <Button x:Name="BtnOpenLog" Grid.Column="6" Content="Открыть лог" Margin="0,0,8,0" MinWidth="105"/>
+            <Button x:Name="BtnReleases" Grid.Column="7" Content="Releases" MinWidth="90"/>
         </Grid>
 
         <!-- Row 5: Output log -->
@@ -469,6 +480,9 @@ $cmbSdCppBackend = $window.FindName("CmbSdCppBackend")
 $btnInstall = $window.FindName("BtnInstall")
 $btnVerify = $window.FindName("BtnVerify")
 $btnUninstall = $window.FindName("BtnUninstall")
+$btnUninstallAll = $window.FindName("BtnUninstallAll")
+$btnSelectAll = $window.FindName("BtnSelectAll")
+$btnSelectNone = $window.FindName("BtnSelectNone")
 $btnCancel = $window.FindName("BtnCancel")
 $btnOpenLog = $window.FindName("BtnOpenLog")
 $btnReleases = $window.FindName("BtnReleases")
@@ -660,6 +674,9 @@ function Set-BusyState {
     $btnInstall.IsEnabled = (-not $Busy) -and $valid -and $script:LastCompatOk
     $btnVerify.IsEnabled = (-not $Busy) -and $valid
     $btnUninstall.IsEnabled = (-not $Busy) -and $valid
+    if ($null -ne $btnUninstallAll) { $btnUninstallAll.IsEnabled = (-not $Busy) -and $valid }
+    if ($null -ne $btnSelectAll) { $btnSelectAll.IsEnabled = -not $Busy }
+    if ($null -ne $btnSelectNone) { $btnSelectNone.IsEnabled = -not $Busy }
     $btnCancel.Visibility = if ($Busy) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
 }
 
@@ -841,11 +858,54 @@ $btnVerify.Add_Click({
     Invoke-InstallerAsync -Arguments @("-Target", "`"$folder`"", "-VerifyOnly") -ActionLabel "Проверка установленных аддонов"
 })
 
+$btnSelectAll.Add_Click({
+    foreach ($entry in $addonCheckboxes.GetEnumerator()) {
+        if ($entry.Value.IsEnabled) { $entry.Value.IsChecked = $true }
+    }
+    Update-OptionsAvailability
+})
+
+$btnSelectNone.Add_Click({
+    foreach ($entry in $addonCheckboxes.GetEnumerator()) {
+        if ($entry.Value.IsEnabled) { $entry.Value.IsChecked = $false }
+    }
+    Update-OptionsAvailability
+})
+
 $btnUninstall.Add_Click({
     $folder = $txtTarget.Text.Trim()
+    $selectedIds = @()
+    foreach ($entry in $addonCheckboxes.GetEnumerator()) {
+        if ($entry.Value.IsEnabled -and ($entry.Value.IsChecked -eq $true)) {
+            $selectedIds += [string]$entry.Key
+        }
+    }
+    if ($selectedIds.Count -eq 0) {
+        [System.Windows.MessageBox]::Show(
+            "Отметьте галочками аддоны, которые нужно удалить.",
+            "Удаление выбранных аддонов",
+            [System.Windows.MessageBoxButton]::OK,
+            [System.Windows.MessageBoxImage]::Information
+        ) | Out-Null
+        return
+    }
+    $listText = $selectedIds -join ", "
     $confirm = [System.Windows.MessageBox]::Show(
-        "Удалить все установленные аддоны из:`n$folder`n`nФайлы самого chaiNNer-C затронуты не будут (проверяется автоматически).",
-        "Удаление аддонов",
+        "Удалить выбранные аддоны ($listText) из:`n$folder`n`nОстальные аддоны и файлы chaiNNer-C затронуты не будут.",
+        "Удаление выбранных аддонов",
+        [System.Windows.MessageBoxButton]::YesNo,
+        [System.Windows.MessageBoxImage]::Question
+    )
+    if ($confirm -eq [System.Windows.MessageBoxResult]::Yes) {
+        Invoke-InstallerAsync -Arguments @("-Target", "`"$folder`"", "-Uninstall", "-Addons", ($selectedIds -join ",")) -ActionLabel "Удаление выбранных аддонов ($listText)"
+    }
+})
+
+$btnUninstallAll.Add_Click({
+    $folder = $txtTarget.Text.Trim()
+    $confirm = [System.Windows.MessageBox]::Show(
+        "Удалить ВСЕ установленные аддоны из:`n$folder`n`nФайлы самого chaiNNer-C затронуты не будут (проверяется автоматически).",
+        "Удаление всех аддонов",
         [System.Windows.MessageBoxButton]::YesNo,
         [System.Windows.MessageBoxImage]::Question
     )
