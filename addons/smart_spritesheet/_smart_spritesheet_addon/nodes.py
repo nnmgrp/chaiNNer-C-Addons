@@ -64,8 +64,15 @@ def _resolve_grid(preset: GridPreset, rows: int, columns: int) -> tuple[int, int
     schema_id="chainner:addons:smart_spritesheet_split",
     name="Smart Spritesheet Split",
     description=[
-        "Automatically pads, resizes, or crops any image so it splits evenly into 2×2 (4), 3×3 (9), or custom tiles — no manual size math needed.",
-        "Powered by a pure C++20 library (smart_spritesheet.dll). Connect Grid Meta to Smart Spritesheet Merge to blend overlap seams and restore exact original dimensions after upscaling.",
+        (
+            "Automatically pads, resizes, or crops any image so it splits evenly "
+            "into 2×2 (4), 3×3 (9), or custom tiles — no manual size math needed."
+        ),
+        (
+            "Powered by a pure C++20 library (smart_spritesheet.dll). Connect Grid "
+            "Meta to Smart Spritesheet Merge to blend overlap seams and restore exact "
+            "original dimensions after upscaling."
+        ),
     ],
     icon="BsFillGrid3X3GapFill",
     inputs=[
@@ -96,11 +103,13 @@ def _resolve_grid(preset: GridPreset, rows: int, columns: int) -> tuple[int, int
             },
         ).with_docs(
             "How to make the image divisible by the grid dimensions automatically. "
-            "'Pad / Extend' uses edge replication so there is zero distortion and no black borders."
+            "'Pad / Extend' uses edge replication so there is zero distortion "
+            "and no black borders."
         ),
         NumberInput("Overlap (px)", min=0, max=512, default=0).with_docs(
-            "Optional overlap border added on each side of every tile so diffusion / SR models produce seamless edges. "
-            "Every output tile keeps identical dimensions (core + 2×overlap) for batch nodes."
+            "Optional overlap border added on each side of every tile so diffusion "
+            "/ SR models produce seamless edges. Every output tile keeps identical "
+            "dimensions (core + 2×overlap) for batch nodes."
         ),
         RowOrderDropdown().with_docs(
             "Order in which tiles are yielded (Row Major or Column Major).",
@@ -110,15 +119,27 @@ def _resolve_grid(preset: GridPreset, rows: int, columns: int) -> tuple[int, int
     outputs=[
         ImageOutput(
             image_type="""
-            let rows = match Input1 { GridPreset::Grid2X2 => 2, GridPreset::Grid3X3 => 3, _ => Input2 };
-            let cols = match Input1 { GridPreset::Grid2X2 => 2, GridPreset::Grid3X3 => 3, _ => Input3 };
+            let rows = match Input1 {
+                GridPreset::Grid2X2 => 2,
+                GridPreset::Grid3X3 => 3,
+                _ => Input2,
+            };
+            let cols = match Input1 {
+                GridPreset::Grid2X2 => 2,
+                GridPreset::Grid3X3 => 3,
+                _ => Input3,
+            };
             let fit_w = match Input4 {
-                FitModeEnum::Pad | FitModeEnum::ResizeUp => ceil(Input0.width / cols) * cols,
-                _ => max(floor(Input0.width / cols), 1) * cols,
+                FitModeEnum::Pad | FitModeEnum::ResizeUp =>
+                    ceil(Input0.width / cols) * cols,
+                _ =>
+                    max(floor(Input0.width / cols), 1) * cols,
             };
             let fit_h = match Input4 {
-                FitModeEnum::Pad | FitModeEnum::ResizeUp => ceil(Input0.height / rows) * rows,
-                _ => max(floor(Input0.height / rows), 1) * rows,
+                FitModeEnum::Pad | FitModeEnum::ResizeUp =>
+                    ceil(Input0.height / rows) * rows,
+                _ =>
+                    max(floor(Input0.height / rows), 1) * rows,
             };
             Image {
                 width: max(floor(fit_w / cols) + Input5 * 2, 1),
@@ -129,19 +150,36 @@ def _resolve_grid(preset: GridPreset, rows: int, columns: int) -> tuple[int, int
         NumberOutput(
             "Index",
             output_type="""
-            let rows = match Input1 { GridPreset::Grid2X2 => 2, GridPreset::Grid3X3 => 3, _ => Input2 };
-            let cols = match Input1 { GridPreset::Grid2X2 => 2, GridPreset::Grid3X3 => 3, _ => Input3 };
+            let rows = match Input1 {
+                GridPreset::Grid2X2 => 2,
+                GridPreset::Grid3X3 => 3,
+                _ => Input2,
+            };
+            let cols = match Input1 {
+                GridPreset::Grid2X2 => 2,
+                GridPreset::Grid3X3 => 3,
+                _ => Input3,
+            };
             min(uint, rows * cols - 1)""",
         ),
         TextOutput("Grid Meta").with_docs(
-            "Connect to Smart Spritesheet Merge to auto-detect scale, blend overlap seams, and restore original size."
+            "Connect to Smart Spritesheet Merge to auto-detect scale, blend "
+            "overlap seams, and restore original size."
         ),
     ],
     iterator_outputs=IteratorOutputInfo(
         outputs=[0, 1],
         length_type="""
-        let rows = match Input1 { GridPreset::Grid2X2 => 2, GridPreset::Grid3X3 => 3, _ => Input2 };
-        let cols = match Input1 { GridPreset::Grid2X2 => 2, GridPreset::Grid3X3 => 3, _ => Input3 };
+        let rows = match Input1 {
+            GridPreset::Grid2X2 => 2,
+            GridPreset::Grid3X3 => 3,
+            _ => Input2,
+        };
+        let cols = match Input1 {
+            GridPreset::Grid2X2 => 2,
+            GridPreset::Grid3X3 => 3,
+            _ => Input3,
+        };
         rows * cols""",
     ),
     kind="generator",
@@ -174,8 +212,14 @@ def smart_spritesheet_split_node(
     schema_id="chainner:addons:smart_spritesheet_merge",
     name="Smart Spritesheet Merge",
     description=[
-        "Stitches tiles produced by Smart Spritesheet Split back into a single image using pure C++20 (smart_spritesheet.dll).",
-        "Auto-detects any upscale factor (1×/2×/4×), smoothly cosine-feathers overlap seams, and restores exact original dimensions.",
+        (
+            "Stitches tiles produced by Smart Spritesheet Split back into a single "
+            "image using pure C++20 (smart_spritesheet.dll)."
+        ),
+        (
+            "Auto-detects any upscale factor (1×/2×/4×), smoothly cosine-feathers "
+            "overlap seams, and restores exact original dimensions."
+        ),
     ],
     icon="BsGrid3X3",
     inputs=[
@@ -184,13 +228,18 @@ def smart_spritesheet_split_node(
             "Metadata string output from Smart Spritesheet Split."
         ),
         BoolInput("Feather Blend Overlap", default=True).with_docs(
-            "Smoothly blends overlapping borders with a raised-cosine feather window to hide tile seams."
+            "Smoothly blends overlapping borders with a raised-cosine feather "
+            "window to hide tile seams."
         ),
         BoolInput("Restore Original Size", default=True).with_docs(
-            "Unpads or resizes the stitched output back to exact (orig_w × scale, orig_h × scale)."
+            "Unpads or resizes the stitched output back to exact "
+            "(orig_w × scale, orig_h × scale)."
         ),
         BoolInput("Save Temp Tiles (Crash Safety)", default=True).with_docs(
-            "Saves every finished tile (.npy + plan.json) to a scratch folder before merging so long GPU runs are never lost if Merge fails or runs out of RAM. Deleted automatically on success unless 'Keep Temp Tiles' is enabled."
+            "Saves every finished tile (.npy + plan.json) to a scratch folder "
+            "before merging so long GPU runs are never lost if Merge fails or "
+            "runs out of RAM. Deleted automatically on success unless "
+            "'Keep Temp Tiles' is enabled."
         ),
         BoolInput("Keep Temp Tiles", default=False).with_docs(
             "Keep the saved tile folder even after a successful merge."
@@ -204,7 +253,8 @@ def smart_spritesheet_split_node(
         )
         .make_optional()
         .with_docs(
-            "Leave empty to store temporary tiles inside chaiNNer-C's backend-storage/temp/smart_spritesheet."
+            "Leave empty to store temporary tiles inside chaiNNer-C's "
+            "backend-storage/temp/smart_spritesheet."
         ),
     ],
     iterator_inputs=IteratorInputInfo(inputs=0),

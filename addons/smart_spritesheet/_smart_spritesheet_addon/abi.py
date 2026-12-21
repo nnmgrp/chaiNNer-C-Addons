@@ -339,7 +339,8 @@ def merge_tiles(
 ) -> np.ndarray:
     if len(tiles) != plan.tile_count:
         raise ValueError(
-            f"Expected {plan.tile_count} tiles ({plan.rows}x{plan.cols}), got {len(tiles)}"
+            f"Expected {plan.tile_count} tiles ({plan.rows}x{plan.cols}), "
+            f"got {len(tiles)}"
         )
     lib = _load_lib()
     norm_tiles: list[np.ndarray] = []
@@ -353,7 +354,8 @@ def merge_tiles(
     for i, arr in enumerate(norm_tiles[1:], start=1):
         if arr.shape != (out_h, out_w, c):
             raise ValueError(
-                f"Tile {i} shape {arr.shape} does not match tile 0 shape {(out_h, out_w, c)}"
+                f"Tile {i} shape {arr.shape} does not match "
+                f"tile 0 shape {(out_h, out_w, c)}"
             )
 
     final_w, final_h = compute_merge_size(plan, out_w, out_h, restore_original)
@@ -414,7 +416,8 @@ class StreamingTileMerger:
     def push(self, tile: np.ndarray) -> None:
         if self._index >= self.plan.tile_count:
             raise ValueError(
-                f"Received more than {self.plan.tile_count} tiles ({self.plan.rows}x{self.plan.cols})"
+                f"Received more than {self.plan.tile_count} tiles "
+                f"({self.plan.rows}x{self.plan.cols})"
             )
         arr, was_2d = _ensure_hwc_f32(tile)
         self._was_2d_all = self._was_2d_all and was_2d
@@ -467,7 +470,8 @@ class StreamingTileMerger:
                 ) from exc
         elif (h, w, c) != self._tile_shape:
             raise ValueError(
-                f"Tile {self._index} shape {(h, w, c)} does not match tile 0 shape {self._tile_shape}"
+                f"Tile {self._index} shape {(h, w, c)} does not match "
+                f"tile 0 shape {self._tile_shape}"
             )
 
         assert self._buf is not None
@@ -495,7 +499,8 @@ class StreamingTileMerger:
     def finalize(self) -> np.ndarray:
         if self._index != self.plan.tile_count or self._buf is None:
             raise ValueError(
-                f"Expected {self.plan.tile_count} tiles ({self.plan.rows}x{self.plan.cols}), got {self._index}"
+                f"Expected {self.plan.tile_count} tiles "
+                f"({self.plan.rows}x{self.plan.cols}), got {self._index}"
             )
         buf = self._buf
         self._buf = None

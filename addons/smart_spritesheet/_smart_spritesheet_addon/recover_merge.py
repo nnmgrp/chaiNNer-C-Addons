@@ -1,7 +1,7 @@
 """Crash-safe tile recovery script for Smart Spritesheet Merge.
 
 Usage:
-    python recover_merge.py "<job_cache_dir>" "<output_image.png>" [--no-feather] [--no-restore]
+    python recover_merge.py "<job_cache_dir>" "<out.png>" [--no-feather] [--no-restore]
 
 Stitches saved ``tile_*.npy`` files using ``plan.json`` and the pure C++20
 ``smart_spritesheet.dll`` via ``StreamingTileMerger`` without re-running GPU nodes.
