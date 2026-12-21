@@ -127,6 +127,34 @@
       }
     },
     {
+      "id": "comfy_kitchen",
+      "stage": 1,
+      "status": "ready",
+      "enabled_by_default": false,
+      "title": "comfy-kitchen (CUDA 13 INT8 / W4A8 ConvRot, zero-pip)",
+      "description": "Нативные CUDA 13 / Triton ядра comfy-kitchen (TensorWiseINT8Layout, AsymW4A8Int8Layout с вращением Адамара) для квантованных моделей Kandinsky ImageSR 2.0 Flash. Распаковывается в _vendor, site-packages не изменяется.",
+      "source_dir": "addons/comfy_kitchen/_comfy_kitchen_addon",
+      "target_subpackage": "comfy_kitchen",
+      "vendor_wheels": [
+        {
+          "filename": "comfy_kitchen-0.2.44-cp312-abi3-win_amd64.whl",
+          "url": "https://files.pythonhosted.org/packages/d6/52/4f720068c3262b87c476fcfd83f16244b2af3eef5494ebb046c7d94c2eba/comfy_kitchen-0.2.44-cp312-abi3-win_amd64.whl",
+          "sha256": "1179bb0f5710ff9c98841a3c7066245ca68726cd3cd45738a60e0f454478c75c"
+        }
+      ],
+      "smoke_test": {
+        "kind": "vendor_wheel",
+        "vendor_checks": ["comfy_kitchen"],
+        "expected_symbols": [
+          "comfy_kitchen.registry",
+          "comfy_kitchen.tensor.QuantizedTensor"
+        ],
+        "vendor_dist_versions": {
+          "comfy-kitchen": "0.2.44"
+        }
+      }
+    },
+    {
       "id": "spandrel_custom_arches",
       "stage": 2,
       "status": "planned",

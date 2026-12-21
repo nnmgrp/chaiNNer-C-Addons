@@ -1165,9 +1165,10 @@ function Invoke-SmokeTest {
         $symbolsCsv = ""
         $metaJson = "{}"
         $vendorMetaJson = "{}"
+        $subpkg = [string]$addon.target_subpackage
 
-        if ($smokeKind -eq "diffsynth") {
-            # Zero-pip DiffSynth smoke: import the vendored packages from _vendor
+        if ($smokeKind -eq "diffsynth" -or $smokeKind -eq "vendor_wheel") {
+            # Zero-pip vendored smoke: import the vendored packages from _vendor
             # (appended to sys.path, never site-packages) and verify metadata.
             $checksCsv = (@($st.vendor_checks) -join ",")
             $symbolsCsv = (@($st.expected_symbols) -join ",")
@@ -1178,7 +1179,7 @@ function Invoke-SmokeTest {
             if ($st.PSObject.Properties["vendor_dist_versions"] -and $null -ne $st.vendor_dist_versions) {
                 $vendorMetaJson = ($st.vendor_dist_versions | ConvertTo-Json -Compress)
             }
-            $pyCode = "import importlib, importlib.metadata as md, json, os, sys; src = os.environ['CHAINNER_SMOKE_SRC']; vendor = os.path.join(src, '_chainner_addons', 'diffsynth', '_vendor'); sys.path.append(vendor); mods = [m for m in os.environ['CHAINNER_SMOKE_CHECKS'].split(',') if m]; missing = [m for m in mods if importlib.util.find_spec(m) is None]; [importlib.import_module(m) for m in mods if m not in missing]; expected = json.loads(os.environ['CHAINNER_SMOKE_META']); bad = []; [bad.append((k, md.version(k))) for k, v in expected.items() if md.version(k) != v]; vexpected = json.loads(os.environ['CHAINNER_SMOKE_VENDOR_META']); vfound = {d.metadata['Name'].lower(): d.version for d in md.distributions(path=[vendor])}; vbad = [(k, vfound.get(k.lower())) for k, v in vexpected.items() if vfound.get(k.lower()) != v]; importlib.import_module('diffsynth'); syms_missing = []; [(lambda s: syms_missing.append(s) if not hasattr(importlib.import_module(s.rsplit('.', 1)[0]) if '.' in s else sys.modules['diffsynth'], s.rsplit('.', 1)[-1]) else None)(item) for item in os.environ['CHAINNER_SMOKE_SYMBOLS'].split(',') if item]; print('DIFFSYNTH VENDOR OK:', mods, 'META:', expected, 'VENDOR:', vexpected) if not (missing or bad or vbad or syms_missing) else print('DIFFSYNTH VENDOR MISSING:', missing, 'META_BAD:', bad, 'VENDOR_BAD:', vbad, 'SYMBOLS_MISSING:', syms_missing); sys.exit(2 if (missing or bad or vbad or syms_missing) else 0)"
+            $pyCode = "import importlib, importlib.metadata as md, importlib.util, json, os, sys; src = os.environ['CHAINNER_SMOKE_SRC']; subpkg = os.environ['CHAINNER_SMOKE_SUBPKG']; vendor = os.path.join(src, '_chainner_addons', subpkg, '_vendor'); sys.path.append(vendor); mods = [m for m in os.environ['CHAINNER_SMOKE_CHECKS'].split(',') if m]; missing = [m for m in mods if importlib.util.find_spec(m) is None]; [importlib.import_module(m) for m in mods if m not in missing]; expected = json.loads(os.environ['CHAINNER_SMOKE_META']); bad = []; [bad.append((k, md.version(k))) for k, v in expected.items() if md.version(k) != v]; vexpected = json.loads(os.environ['CHAINNER_SMOKE_VENDOR_META']); vfound = {d.metadata['Name'].lower(): d.version for d in md.distributions(path=[vendor])}; vbad = [(k, vfound.get(k.lower())) for k, v in vexpected.items() if vfound.get(k.lower()) != v]; syms_missing = []; [(lambda s: syms_missing.append(s) if not hasattr(importlib.import_module(s.rsplit('.', 1)[0]) if '.' in s else sys.modules[mods[0]], s.rsplit('.', 1)[-1]) else None)(item) for item in os.environ['CHAINNER_SMOKE_SYMBOLS'].split(',') if item]; label = subpkg.upper(); print(label + ' VENDOR OK:', mods, 'META:', expected, 'VENDOR:', vexpected) if not (missing or bad or vbad or syms_missing) else print(label + ' VENDOR MISSING:', missing, 'META_BAD:', bad, 'VENDOR_BAD:', vbad, 'SYMBOLS_MISSING:', syms_missing); sys.exit(2 if (missing or bad or vbad or syms_missing) else 0)"
         } else {
             $hostPkg = [string]$st.host_package
             $epMod = [string]$st.entrypoint_module
@@ -1208,6 +1209,7 @@ function Invoke-SmokeTest {
             $env:CHAINNER_SMOKE_SYMBOLS = $symbolsCsv
             $env:CHAINNER_SMOKE_META = $metaJson
             $env:CHAINNER_SMOKE_VENDOR_META = $vendorMetaJson
+            $env:CHAINNER_SMOKE_SUBPKG = $subpkg
 
             Write-LogLine "[SMOKE] Testing addon '$($addon.id)' with $PyExe..."
             $res = Invoke-NativeQuietStderr -Exe $PyExe -Arguments @("-c", $pyCode)
@@ -1230,6 +1232,7 @@ function Invoke-SmokeTest {
             Remove-Item Env:CHAINNER_SMOKE_SYMBOLS -ErrorAction SilentlyContinue
             Remove-Item Env:CHAINNER_SMOKE_META -ErrorAction SilentlyContinue
             Remove-Item Env:CHAINNER_SMOKE_VENDOR_META -ErrorAction SilentlyContinue
+            Remove-Item Env:CHAINNER_SMOKE_SUBPKG -ErrorAction SilentlyContinue
         }
     }
     return $allOk
