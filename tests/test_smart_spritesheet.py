@@ -201,7 +201,9 @@ def test_cyrillic_temp_folder_and_empty_optional_default(tmp_path: Path) -> None
     assert "%~dp0." in bat_text
 
     # Empty / None must also succeed without raising.
-    img = np.ones((64, 64, 3), dtype=np.float32) * 0.5
+    # Pure red in chaiNNer-C's OpenCV BGR order: (B=0, G=0, R=1).
+    img = np.zeros((64, 64, 3), dtype=np.float32)
+    img[:, :, 2] = 1.0
     plan = compute_plan(64, 64, 2, 2, fit_mode=FIT_PAD, overlap=0)
     canvas, was_2d = prepare_canvas(img, plan)
     for i in range(plan.tile_count):
@@ -210,5 +212,13 @@ def test_cyrillic_temp_folder_and_empty_optional_default(tmp_path: Path) -> None
     # Test CLI recovery with --root pointing to a Cyrillic path.
     rc = recover_main(["--root", str(cyr_dir)])
     assert rc == 0
-    assert (job_dir / "recovered.png").is_file()
+    out_png = job_dir / "recovered.png"
+    assert out_png.is_file()
+    # Verify BGR order was preserved (red stays red, not swapped to blue).
+    import cv2
+
+    buf = np.frombuffer(out_png.read_bytes(), dtype=np.uint8)
+    decoded = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    assert decoded is not None
+    assert tuple(int(v) for v in decoded[0, 0]) == (0, 0, 255)
     cleanup_job_cache_dir(job_dir)

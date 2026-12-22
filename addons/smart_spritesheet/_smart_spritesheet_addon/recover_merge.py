@@ -121,17 +121,13 @@ def main(argv: list[str] | None = None) -> int:
         restore_original=not args.no_restore,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
+    # chaiNNer-C keeps images in OpenCV BGR / BGRA order in memory.
     # Save via cv2.imencode + Path.write_bytes so Unicode/Cyrillic paths work
     # reliably on Windows (cv2.imwrite fails silently on non-ASCII paths).
     try:
         import cv2  # type: ignore[import-not-found]
 
-        out = np.clip(result, 0.0, 1.0)
-        if out.ndim == 3 and out.shape[2] == 3:
-            out = out[:, :, ::-1]
-        elif out.ndim == 3 and out.shape[2] == 4:
-            out = out[:, :, [2, 1, 0, 3]]
-        out_u8 = (out * 255.0 + 0.5).astype(np.uint8)
+        out_u8 = (np.clip(result, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
         ext = output.suffix if output.suffix else ".png"
         ok, buf = cv2.imencode(ext, out_u8)
         if not ok:
@@ -140,7 +136,12 @@ def main(argv: list[str] | None = None) -> int:
     except ImportError:
         from PIL import Image
 
-        out_u8 = (np.clip(result, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+        out = np.clip(result, 0.0, 1.0)
+        if out.ndim == 3 and out.shape[2] == 3:
+            out = out[:, :, ::-1]
+        elif out.ndim == 3 and out.shape[2] == 4:
+            out = out[:, :, [2, 1, 0, 3]]
+        out_u8 = (out * 255.0 + 0.5).astype(np.uint8)
         Image.fromarray(out_u8).save(output)
 
     print(f"RECOVERED: {output} shape={result.shape}")
