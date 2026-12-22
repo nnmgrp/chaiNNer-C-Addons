@@ -179,6 +179,30 @@
       }
     },
     {
+      "id": "layer_export",
+      "stage": 1,
+      "status": "ready",
+      "enabled_by_default": false,
+      "title": "Layer Export (PSD / PSB / KRA, zero-pip)",
+      "description": "Две ноды без внешних зависимостей: сборка лёгкого 8-bit стека слоёв (base + обрезанные ROI выпрямленных рамок) и сохранение в PSB / PSD / KRA с ZIP/RLE сжатием, DPI и направляющими.",
+      "source_dir": "addons/layer_export/_layer_export_addon",
+      "target_subpackage": "layer_export",
+      "entrypoints": [
+        {
+          "source": "addons/layer_export/entrypoints/chaiNNer_standard/layer_export_addon.py",
+          "target": "packages/chaiNNer_standard/layer_export_addon.py"
+        }
+      ],
+      "smoke_test": {
+        "host_package": "packages.chaiNNer_standard",
+        "entrypoint_module": "packages.chaiNNer_standard.layer_export_addon",
+        "expected_nodes": [
+          "chainner:addons:build_panel_layers",
+          "chainner:addons:save_psd_kra"
+        ]
+      }
+    },
+    {
       "id": "spandrel_custom_arches",
       "stage": 2,
       "status": "planned",
